@@ -23,4 +23,7 @@
 
 | 插件 | 类型 | 说明 | 主程序要求 |
 | --- | --- | --- | --- |
-| [对话模式](plugins/cli-manager.conversation/plugin.json) `cli-manager.conversation` | 声明式，通用 | 用对话界面查看和操作正在运行的 Claude Code 与 Codex 终端，可随时切回终端 | 支持 `terminal.conversation.v1`，见 [CLI-Manager#304](https://github.com/dark-hxx/CLI-Manager/pull/304) |
+| [对话模式](plugins/cli-manager.conversation/plugin.json) `cli-manager.conversation` | 声明式，通用 | 用对话界面查看和操作正在运行的 Claude Code 与 Codex 终端，可随时切回终端 | 支持 `terminal.conversation.v1`，见 [CLI-Manager#305](https://github.com/dark-hxx/CLI-Manager/pull/305) |
+| [内置主题](plugins/cli-manager.themes/plugin.json) `cli-manager.themes` | 资源，通用 | 主题商店的内置主题包：Claude 浅色与深色，以及原有 24 套配色，都带终端颜色 | 支持 `ui.themes.v1`，见 [CLI-Manager#305](https://github.com/dark-hxx/CLI-Manager/pull/305) |
+
+这两个插件也内置在主程序中。第三方来源与许可见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
