@@ -1,10 +1,10 @@
 {
   "name": "对话模式",
-  "description": "用对话方式查看和操作正在运行的 Claude Code 与 Codex 终端。内容由主程序在本机读取，不会交给插件。",
+  "description": "用对话方式查看和操作正在运行的 Claude Code、Codex 与 Antigravity CLI 终端。内容由主程序在本机读取，不会交给插件。",
   "command.toggle": "切换对话 / 终端",
   "settingGroup.startInChat": "显示",
   "settingGroup.queueWhileBusy": "输入",
-  "setting.startInChat": "Claude Code 与 Codex 终端默认显示对话",
+  "setting.startInChat": "Claude Code、Codex 与 Antigravity CLI 终端默认显示对话",
   "settingDesc.startInChat": "只影响还没有手动切换过的终端，随时可在右上角切换。",
   "setting.showThinking": "显示思考过程",
   "setting.showPet": "显示像素小宠物",

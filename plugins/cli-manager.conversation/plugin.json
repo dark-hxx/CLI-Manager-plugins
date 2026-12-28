@@ -1,25 +1,25 @@
 {
   "id": "cli-manager.conversation",
   "name": "对话模式 · Conversation",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "declarative",
   "apiVersion": 1,
   "entry": "conversation.json",
-  "description": "Read and drive running Claude Code and Codex terminals as a conversation. Content stays in the host and is never passed to the plugin.",
+  "description": "Read and drive running Claude Code, Codex and Antigravity CLI terminals as a conversation. Content stays in the host and is never passed to the plugin.",
   "permissions": [],
   "requires": ["terminal.conversation.v1", "commands.v2"],
   "meta": {
     "icon": "bot",
     "category": "ai",
     "author": "rikkely",
-    "keywords": ["对话", "聊天", "chat", "conversation", "claude", "codex"],
+    "keywords": ["对话", "聊天", "chat", "conversation", "claude", "codex", "antigravity"],
     "repository": "https://github.com/dark-hxx/CLI-Manager",
     "issues": "https://github.com/dark-hxx/CLI-Manager/issues",
-    "changelog": "首版：在终端标签内切换对话与终端，支持 Claude Code 与 Codex。"
+    "changelog": "支持 Antigravity CLI。需要包含对应支持的主程序，旧版主程序仍只对 Claude Code 与 Codex 生效。"
   },
   "contributes": {
     "settings": [
-      {"key": "startInChat", "title": "Start Claude Code and Codex terminals in the conversation view", "default": true, "group": "Display",
+      {"key": "startInChat", "title": "Start Claude Code, Codex and Antigravity CLI terminals in the conversation view", "default": true, "group": "Display",
        "description": "Applies to terminals you have not switched yourself. You can switch at any time in the top right corner."},
       {"key": "showThinking", "title": "Show thinking", "default": true, "group": "Display"},
       {"key": "showPet", "title": "Show the pixel companion", "default": true, "group": "Display",
