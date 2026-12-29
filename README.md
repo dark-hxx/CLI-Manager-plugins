@@ -23,10 +23,9 @@
 
 | 插件 | 类型 | 说明 | 主程序要求 |
 | --- | --- | --- | --- |
-| [对话模式](plugins/cli-manager.conversation/plugin.json) `cli-manager.conversation` | 声明式，通用 | 用对话界面查看和操作正在运行的 Claude Code 与 Codex 终端，可随时切回终端 | 支持 `terminal.conversation.v1` |
 | [内置主题](plugins/cli-manager.themes/plugin.json) `cli-manager.themes` | 资源，通用 | Claude 浅色与深色，以及原有 24 套配色，都带有配套终端颜色 | 支持 `ui.themes.v1` |
 
-两个插件也内置在主程序中。第三方来源与许可见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。上架需要兼容相应能力的主程序；市场签名不替代兼容性验收。
+内置主题也随主程序附带。对话模式已改为主程序自带的功能，不再以插件提供。第三方来源与许可见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。上架需要兼容相应能力的主程序；市场签名不替代兼容性验收。
 
 ## 本地离线验证
 
