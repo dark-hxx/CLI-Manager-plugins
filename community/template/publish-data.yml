@@ -1,16 +1,19 @@
 # 主题包和声明式插件的发布工作流。放到你仓库的 .github/workflows/publish.yml。
-# 推送标签 v1.0.0 就会打包并建立 Release，标签要和 plugin.json 的 version 一致。
+# 推送标签就会打包并建立 Release，标签里的版本要和 plugin.json 的 version 一致：
+#   仓库只有一个插件：v1.0.0
+#   仓库有多个插件：  插件目录名-v1.0.0，只发布这一个
 name: Publish plugin
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*', '*-v[0-9]*']
 
 permissions:
   contents: write
 
 env:
-  PLUGIN_DIR: .   # plugin.json 所在的目录
+  SINGLE: .       # 标签 v1.0.0 发布这个目录里的插件
+  MANY: plugins   # 标签 nord-theme-v1.0.0 发布 plugins/nord-theme
 
 jobs:
   publish:
@@ -26,12 +29,23 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - name: Check the tag, then pack
+      - name: Find the plugin this tag is for
+        shell: bash
         run: |
-          version=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$PLUGIN_DIR/plugin.json")
-          test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::标签应为 v$version"; exit 1; }
-          python .clim/plugin-sdk/plugin.py pack "$PLUGIN_DIR" --output "$RUNNER_TEMP/out"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^(([A-Za-z0-9][A-Za-z0-9._-]*)-)?v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            echo "::error::标签应为 v1.0.0，或 插件目录名-v1.0.0"; exit 1
+          fi
+          name="${BASH_REMATCH[2]}" version="${BASH_REMATCH[3]}"
+          folder="${name:+$MANY/$name}"; folder="${folder:-$SINGLE}"
+          test -f "$folder/plugin.json" || { echo "::error::找不到 $folder/plugin.json"; exit 1; }
+          actual=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$folder/plugin.json" | tr -d '\r')
+          test "$actual" = "$version" || { echo "::error::标签写的是 $version，plugin.json 是 $actual"; exit 1; }
+          echo "FOLDER=$folder" >> "$GITHUB_ENV"
+          # 多插件仓库里，单个插件的发布不占用仓库的 Latest。
+          echo "LATEST=$([ -z "$name" ] && echo true || echo false)" >> "$GITHUB_ENV"
+      - name: Pack
+        run: python .clim/plugin-sdk/plugin.py pack "$FOLDER" --output "$RUNNER_TEMP/out"
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/*.fdplug --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/*.fdplug --title "$GITHUB_REF_NAME" --latest="$LATEST" --generate-notes

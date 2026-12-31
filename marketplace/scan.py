@@ -29,6 +29,7 @@ from validation import TARGETS, precedence
 
 TOPIC = "cli-manager-plugin"
 SEARCH_CAP = 1000  # GitHub gives one search no more results than this, whatever it counts
+RECENT = 100  # releases read from each repository; the most GitHub gives in one answer
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 ASSET = re.compile(rf"(?P<id>[a-z0-9._-]+?)-(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)?)"
                    rf"-(?P<target>universal|{'|'.join(TARGETS)})\.fdplug")
@@ -157,9 +158,25 @@ class Scan:
         return [e for e in entries if (e["manifest"]["id"], e["manifest"]["version"]) not in banned
                 and e["manifest"]["id"] not in self.official]
 
+    def releases(self, name, repo):
+        """The latest releases, and any older one that something listed still comes from.
+
+        One repository may hold several plugins, or an app that is released far more often.
+        A plugin that rests while they move on must not slide off the end of the page.
+        """
+        path = f"repos/{repo['full_name']}/releases"
+        found = self.api(f"{path}?per_page={RECENT}")
+        listed = {e["tag"] for e in self.previous["entries"] if e["repository"].lower() == name}
+        for tag in sorted(listed - {r["tag_name"] for r in found}):
+            try:
+                found.append(self.api(f"{path}/tags/{tag}"))
+            except Missing:
+                pass
+        return found
+
     def read(self, name, repo):
         kept = []
-        for tag, asset, match in newest(self.api(f"repos/{repo['full_name']}/releases?per_page=20")):
+        for tag, asset, match in newest(self.releases(name, repo)):
             try:
                 entry = self.examine(name, repo, tag, asset, match)
             except Rejected as error:
