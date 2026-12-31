@@ -4,7 +4,7 @@
 
 ## 四步上架
 
-1. 用主仓库的 [plugin-sdk](https://github.com/dark-hxx/CLI-Manager/tree/clim-gpui/plugin-sdk) 创建插件，在本地试好。
+1. 用主仓库的 [plugin-sdk](https://github.com/dark-hxx/CLI-Manager/tree/clim-gpui/plugin-sdk) 创建插件，在本地试好，做法见[开发流程](../README.md#插件开发流程)。
 2. 把发布工作流放到你仓库的 `.github/workflows/publish.yml`：
    - 主题包、声明式插件用 [publish-data.yml](template/publish-data.yml)
    - 原生插件用 [publish-native.yml](template/publish-native.yml)
