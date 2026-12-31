@@ -1,0 +1,71 @@
+# 原生插件的发布工作流。放到你仓库的 .github/workflows/publish.yml。
+# 推送标签 v1.0.0 就会在各平台打包、生成构建证明并建立 Release。没有构建证明的原生插件不会被收录。
+name: Publish plugin
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  PLUGIN_DIR: .   # plugin.json 所在的目录
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        include:   # 不支持的平台删掉对应的一行
+          - {os: windows-latest, target: windows-x64}
+          - {os: macos-15, target: darwin-arm64}
+          - {os: macos-15, target: darwin-x64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: dark-hxx/CLI-Manager
+          ref: clim-gpui
+          path: .clim
+          sparse-checkout: plugin-sdk
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - if: matrix.target == 'darwin-x64'
+        run: rustup target add x86_64-apple-darwin
+      - name: Check the tag, then build and pack
+        shell: bash
+        run: |
+          version=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$PLUGIN_DIR/plugin.json" | tr -d '\r')
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::标签应为 v$version"; exit 1; }
+          python .clim/plugin-sdk/plugin.py pack "$PLUGIN_DIR" --output out --target ${{ matrix.target }}
+      - uses: actions/attest@v4
+        with:
+          subject-path: out/*.fdplug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.target }}
+          path: out/*.fdplug
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.fdplug --title "$GITHUB_REF_NAME" --generate-notes

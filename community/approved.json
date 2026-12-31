@@ -1,0 +1,7 @@
+{
+  "GAMPA228/FarDock": {
+    "id": 1495738271,
+    "native": true,
+    "plugins": ["fardock.tap-code"]
+  }
+}

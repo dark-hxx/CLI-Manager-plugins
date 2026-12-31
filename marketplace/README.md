@@ -1,27 +1,87 @@
-# 市场目录与发布工具
+# 发布工具
 
-- `catalog.json`：本仓库负责构建和发布的插件源码清单。
-- `revoked.json`：撤销记录；正式更新时必须包含当前线上索引已有的全部记录。
-- `store.py`：清单验证、universal 包构建、签名和索引生成。
-- `validation.py`：与主仓库 `plugin-sdk/validation.py` 同步的 SDK 清单校验实现。
-- `publish.py`：只发布到 `dark-hxx/CLI-Manager-plugins` 的 v2 Release。
-- `test_store.py`：不联网的校验、签名和发布保护测试。
+| 文件 | 作用 |
+| --- | --- |
+| `catalog.json` | 参与发布的官方插件 |
+| `revoked.json` | 撤销的官方插件版本，只能增加 |
+| `official.pub`、`community.pub` | 两份目录的公钥，和主程序 `packaging/` 里的必须一致 |
+| `store.py` | 打包、签名、验证目录 |
+| `publish.py` | 上传插件包，更新目录 |
+| `scan.py` | 查找第三方插件，生成社区目录 |
+| `page.py` | 把两份目录做成网页 |
+| `github.py` | 调用 GitHub 的几个函数 |
+| `validation.py` | 清单校验，与主仓库 `plugin-sdk/validation.py` 保持相同 |
 
-运行命令从仓库根目录执行，见 [主 README](../README.md)。
+## 两份目录
 
-## 保留当前市场条目
+| | 官方 | 社区 |
+| --- | --- | --- |
+| 固定 Release | `plugin-store-v3` | `plugin-community-v3` |
+| `dist` 分支副本 | `official/index.json` | `community/index.json` |
+| 插件包 | 本仓库的 `plugins-<运行编号>-<次数>` | 作者自己的 Release |
+| 签名 | 目录和插件包都由官方私钥签名 | 社区私钥签名目录，并在目录里附上每个清单的签名 |
+| 发布 | 合并后等人批准 | 扫描到变化就自动更新 |
 
-签名器可接受一份已验签的当前索引，并将其内本次未重新构建的条目按原始索引内容保留：
+目录是一个 JSON：`payload` 是 Base64 编码的内容，`signature` 是对它的 Ed25519 签名。内容如下：
 
-```powershell
-python -I -B marketplace/store.py sign `
-  --input target/store-build `
-  --output target/store-demo `
-  --run-id 123 --attempt 1 --serial 9001 --demo `
-  --previous-index previous-index.json `
-  --previous-public-key previous-public-key.txt
+```json
+{
+  "schema": 3,
+  "channel": "community",
+  "serial": 12,
+  "entries": [{
+    "manifest": {}, "tag": "v1.0.0", "asset": "alice.nord-theme-1.0.0-universal.fdplug",
+    "sha256": "…", "size": 7087,
+    "repository": "alice/nord-theme", "owner": 1, "signature": "…"
+  }],
+  "revoked": [{"id": "alice.nord-theme", "version": "0.9.0"}]
+}
 ```
 
-索引和公钥应通过受信渠道取得；不要只根据未验签下载结果做正式签名。当前市场包进入新索引时保留原 Release tag、原资产名、原 SHA-256、大小和 manifest，不重新构建旧包。发布器只把当前 run 新构建的包上传到新快照 Release，最后更新固定索引。
+`repository`、`owner`、`signature` 只出现在社区目录。`serial` 每次加一，程序会拒绝比见过的更旧的目录，也会拒绝撤销记录变少的目录。
 
-正式工作流在签名阶段下载并验签当前固定索引，之后才生成含“旧条目 + 本次新包”的候选索引。新索引 serial 从已验签的当前索引 serial 加一，确保仓库迁移后也能继续递增；撤销记录不能减少。`bootstrap` 已在发布器中禁用；本阶段不接入其他仓库。
+以后可以在条目里增加字段：桌面程序会跳过看不懂的条目，其余照常显示。旧版程序使用的 `plugin-store-v2` 由原来的脚本维护，这里不写它。
+
+## 生成密钥
+
+需要两把 Ed25519 私钥。在自己的电脑上用 Git Bash 或终端执行，不要放进仓库：
+
+```bash
+mkdir -p ~/clim-plugin-keys && cd ~/clim-plugin-keys
+for name in official community; do
+  openssl genpkey -algorithm ed25519 -out $name.pem
+  openssl pkey -in $name.pem -outform DER | tail -c 32 | base64 > $name.key
+  openssl pkey -in $name.pem -pubout -outform DER | tail -c 32 | base64 > $name.pub
+done
+cat official.pub community.pub
+```
+
+`.pem` 和 `.key` 是私钥，请另存一份离线备份：GitHub 的 Secret 存进去后读不出来，丢了只能换公钥并重新发布主程序。`.pub` 是公钥，可以公开。
+
+## 首次设置
+
+需要仓库管理员：
+
+1. Settings → Environments 新建 `plugin-release`：设置 Required reviewers，部署分支只允许 `main`，加入 Secret `PLUGIN_STORE_PRIVATE_KEY`，内容是 `official.key`。
+2. 新建 `plugin-community`：不设审批人，部署分支只允许 `main`，加入 Secret `PLUGIN_COMMUNITY_PRIVATE_KEY`，内容是 `community.key`。
+3. 把两个公钥写进 `marketplace/official.pub` 和 `marketplace/community.pub`，并同步到主程序的 `packaging/market.pub` 和 `packaging/community.pub`。
+4. Settings → Secrets and variables → Actions → Variables 加入 `PLUGIN_COMMUNITY=true`，开始扫描第三方插件。
+5. 想要网页时，Settings → Pages 的 Source 选 GitHub Actions，再加入变量 `PLUGIN_SITE=true`。
+
+私钥也可以用命令放进去：
+
+```bash
+gh secret set PLUGIN_STORE_PRIVATE_KEY --repo dark-hxx/CLI-Manager-plugins --env plugin-release < official.key
+gh secret set PLUGIN_COMMUNITY_PRIVATE_KEY --repo dark-hxx/CLI-Manager-plugins --env plugin-community < community.key
+```
+
+## 本地验证
+
+需要 Python 3.11+ 和 `cryptography`，不连网，也不需要私钥：
+
+```bash
+python -I -B marketplace/test_store.py
+python -I -B marketplace/test_scan.py
+python -I -B marketplace/store.py build --output target/unsigned
+python -I -B marketplace/store.py sign --input target/unsigned --output target/demo --run-id 1 --attempt 1 --demo
+```

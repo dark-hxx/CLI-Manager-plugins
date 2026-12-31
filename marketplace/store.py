@@ -1,12 +1,15 @@
-"""Build outside the signing job. In the signing job read only reviewed sources and ZIP data."""
+"""Build, sign and verify the store's packages and its two signed directories.
+
+Building needs no key. In the signing job, read only reviewed sources and ZIP data.
+"""
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import stat
-import subprocess
 import sys
 import zipfile
 
@@ -17,6 +20,11 @@ from validation import TARGETS, merge_locales, loads, require, validate_id, vali
 MIB = 1024 * 1024
 PACKAGE_BOUND = 32 * MIB
 INDEX_BOUND = 4 * MIB
+ENTRY_BOUND = 2048
+SCHEMA = 3
+# Each directory has its own key and its own fixed Release. Desktop builds
+# before v3 keep reading plugin-store-v2, which this repository never writes.
+CHANNELS = {"official": "plugin-store-v3", "community": "plugin-community-v3"}
 
 
 def encode(obj):
@@ -54,6 +62,14 @@ def catalog():
     entries = loads((ROOT / "marketplace" / "catalog.json").read_bytes())
     require(isinstance(entries, dict) and entries, "invalid or empty plugin catalog")
     return entries
+
+
+def public_key(channel):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    require(channel in CHANNELS, "unknown channel")
+    text = (ROOT / "marketplace" / f"{channel}.pub").read_text(encoding="ascii").strip()
+    require(text, f"marketplace/{channel}.pub is empty: generate the signing key first")
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(text, validate=True))
 
 
 def source_folder(pid, entry):
@@ -151,10 +167,10 @@ def check_program(raw, target):
                 and raw[12:16] == b"\x02\0\0\0", "invalid Mach-O executable")
 
 
-def inspect(path, template):
-    """Treat build artifacts as untrusted. Do not extract; sign only reconstructed archives."""
-    require(regular(path) <= PACKAGE_BOUND, "oversized package")
-    with zipfile.ZipFile(path) as z:
+def read_package(data):
+    """Read an untrusted, unsigned package in memory. Nothing is ever extracted."""
+    require(len(data) <= PACKAGE_BOUND, "oversized package")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
         infos = z.infolist()
         require(2 <= len(infos) <= 511 and len(set(z.namelist())) == len(infos)
                 and sum(i.file_size for i in infos) <= 128 * MIB - 4096, "invalid ZIP limits")
@@ -164,25 +180,29 @@ def inspect(path, template):
                     and not item.flag_bits & 1 and not item.is_dir()
                     and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                     "unsafe ZIP entry")
-        require(z.getinfo("manifest.json").file_size <= 256 * 1024, "oversized manifest")
+        require("manifest.json" in z.namelist() and z.getinfo("manifest.json").file_size <= 256 * 1024,
+                "missing or oversized manifest")
         raw = z.read("manifest.json")
         m = loads(raw)
         validate_manifest(m)
         hashes = m["files"]
-        require(encode(m) == encode(dict(template, files=hashes)), "unreviewed manifest")
         require(set(z.namelist()) == {"manifest.json", *hashes}, "unexpected archive content")
         payload = {name: z.read(name) for name in hashes}
     require({k: digest(v) for k, v in payload.items()} == hashes, "invalid payload checksum")
-    entry = m["entry"]
-    expected = static_files(m["id"])
+    entry = payload[m["entry"]]
     if m["type"] == "native":
-        require(entry not in expected, "entry collides with payload")
-        check_program(payload[entry], m["target"])
-        expected[entry] = hashes[entry]
+        check_program(entry, m["target"])
     else:
-        require(len(payload[entry]) <= MIB and isinstance(loads(payload[entry]), dict),
-                "invalid data entry")
-    require(hashes == expected, "payload differs from reviewed source")
+        require(len(entry) <= MIB and isinstance(loads(entry), dict), "invalid data entry")
+    return m, raw, payload
+
+
+def inspect(path, template):
+    """Treat build artifacts as untrusted. Sign only what the reviewed source declares."""
+    require(regular(path) <= PACKAGE_BOUND, "oversized package")
+    m, raw, payload = read_package(path.read_bytes())
+    require(encode(m) == encode(dict(template, files=m["files"])), "unreviewed manifest")
+    require(m["files"] == static_files(m["id"]), "payload differs from reviewed source")
     return m, raw, payload
 
 
@@ -195,62 +215,80 @@ def write_package(path, raw, payload, key):
     require(path.stat().st_size <= PACKAGE_BOUND, "signed archive too large")
 
 
-def sign(inputs, output, key, tag, serial, previous=None, previous_public=None):
-    require(0 < serial < 2**63, "invalid serial")
-    expected = sources()
-    require(set(p.name for p in inputs.iterdir()) == set(expected), "missing or extra build artifacts")
-    output.mkdir(parents=True, exist_ok=False)
-    entries = []
-    for name, template in expected.items():
-        m, raw, payload = inspect(inputs / name, template)
-        path = output / name
-        write_package(path, raw, payload, key)
-        entries.append({"manifest": m, "sha256": digest(path.read_bytes()), "size": path.stat().st_size,
-                        "tag": tag, "asset": name})
-    revoked = loads((ROOT / "marketplace" / "revoked.json").read_bytes())
-    if previous is not None:
-        require(previous_public is not None, "previous index public key is required")
-        old = verify_index(previous, previous_public)
-        require(serial > old["serial"], "serial must increase beyond the current index")
-        require(revocations(old["revoked"]) <= revocations(revoked), "current revocations must be retained")
-        current_assets = {item["asset"] for item in entries}
-        preserved = []
-        for entry in old["entries"]:
-            if entry["asset"] in current_assets:
-                require(any(new["asset"] == entry["asset"] and new["manifest"] == entry["manifest"]
-                            for new in entries), "published plugin changed without a version bump")
-                continue
-            preserved.append(entry)
-        entries.extend(preserved)
-    catalog = encode({"schema": 1, "serial": serial, "entries": entries, "revoked": revoked})
-    index = encode({"payload": b64(catalog), "signature": b64(key.sign(catalog))})
-    require(len(index) <= INDEX_BOUND, "index too large")
-    (output / "index.json").write_bytes(index)
+def seal(channel, serial, entries, revoked, key):
+    require(channel in CHANNELS and 0 < serial < 2**63, "invalid channel or serial")
+    require(len(entries) <= ENTRY_BOUND, "too many entries")
+    payload = encode({"schema": SCHEMA, "channel": channel, "serial": serial,
+                      "entries": entries, "revoked": revoked})
+    raw = encode({"payload": b64(payload), "signature": b64(key.sign(payload))})
+    require(len(raw) <= INDEX_BOUND, "index too large")
+    return raw
 
 
-def verify_index(raw, public):
+def verify_index(raw, public, channel):
     require(len(raw) <= INDEX_BOUND, "oversized index")
     envelope = loads(raw)
     require(set(envelope) == {"payload", "signature"}, "invalid index envelope")
     payload = base64.b64decode(envelope["payload"], validate=True)
     public.verify(base64.b64decode(envelope["signature"], validate=True), payload)
     doc = loads(payload)
-    require(set(doc) == {"schema", "serial", "entries", "revoked"} and doc["schema"] == 1
-            and isinstance(doc["entries"], list) and len(doc["entries"]) <= 256
+    require(set(doc) == {"schema", "channel", "serial", "entries", "revoked"}
+            and doc["schema"] == SCHEMA and doc["channel"] == channel
+            and isinstance(doc["entries"], list) and len(doc["entries"]) <= ENTRY_BOUND
             and type(doc["serial"]) is int and 0 < doc["serial"] < 2**63,
-            "unsupported catalog")
+            "unsupported directory")
     revocations(doc["revoked"])
     return doc
 
 
-def credentials(demo):
+def pending(old):
+    """What the reviewed sources add to the verified current directory: package names, and withdrawals."""
+    published = {e["asset"]: e["manifest"] for e in old["entries"]} if old else {}
+    fresh = []
+    for name, template in sources().items():
+        if name not in published:
+            fresh.append(name)
+            continue
+        built = dict(template, files=static_files(template["id"]))
+        require(encode(built) == encode(published[name]),
+                f"{name}: published plugin changed without a version bump")
+    banned = revocations(loads((ROOT / "marketplace" / "revoked.json").read_bytes()))
+    known = revocations(old["revoked"]) if old else set()
+    require(known <= banned, "current revocations must be retained")
+    return fresh, banned != known
+
+
+def sign(inputs, output, key, tag, old=None):
+    """Sign only packages the current directory lacks; everything it lists stays as published."""
+    expected = sources()
+    require(set(p.name for p in inputs.iterdir()) == set(expected), "missing or extra build artifacts")
+    fresh, _ = pending(old)
+    output.mkdir(parents=True, exist_ok=False)
+    revoked = loads((ROOT / "marketplace" / "revoked.json").read_bytes())
+    banned = revocations(revoked)
+    entries = []
+    for name in fresh:
+        m, raw, payload = inspect(inputs / name, expected[name])
+        path = output / name
+        write_package(path, raw, payload, key)
+        entries.append({"manifest": m, "sha256": digest(path.read_bytes()), "size": path.stat().st_size,
+                        "tag": tag, "asset": name})
+    if old:
+        entries += [e for e in old["entries"]
+                    if (e["manifest"]["id"], e["manifest"]["version"]) not in banned]
+    raw = seal("official", old["serial"] + 1 if old else 1, entries, revoked, key)
+    (output / "index.json").write_bytes(raw)
+
+
+def credentials(channel, demo=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     if demo:
         require(not os.getenv("PLUGIN_STORE_PRIVATE_KEY"), "do not use --demo with signing credentials")
         return Ed25519PrivateKey.generate()
-    key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(os.environ["PLUGIN_STORE_PRIVATE_KEY"], validate=True))
-    require(b64(key.public_key().public_bytes_raw()) == os.environ["CLI_MANAGER_PLUGIN_PUBLIC_KEY"],
-            "host and signer keys do not match")
+    seed = base64.b64decode(os.environ["PLUGIN_STORE_PRIVATE_KEY"].strip(), validate=True)
+    key = Ed25519PrivateKey.from_private_bytes(seed)
+    require(key.public_key().public_bytes_raw() == public_key(channel).public_bytes_raw(),
+            f"the private key does not match marketplace/{channel}.pub")
     return key
 
 
@@ -258,32 +296,38 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="mode", required=True)
     compile_cmd = cmd.add_parser("build")
-    compile_cmd.add_argument("--target", required=True, choices=["universal", *TARGETS])
+    compile_cmd.add_argument("--target", default="universal", choices=["universal"])
     compile_cmd.add_argument("--output", required=True, type=Path)
     signer = cmd.add_parser("sign")
     signer.add_argument("--input", type=Path, required=True)
     signer.add_argument("--output", type=Path, required=True)
     signer.add_argument("--run-id", type=int, required=True)
     signer.add_argument("--attempt", type=int, required=True)
-    signer.add_argument("--serial", type=int, required=True)
     signer.add_argument("--previous-index", type=Path)
-    signer.add_argument("--previous-public-key", type=Path)
-    signer.add_argument("--demo", action="store_true")
+    signer.add_argument("--demo", action="store_true", help="throwaway key; ignores the live directory")
+    planner = cmd.add_parser("plan", help="say whether the sources add anything to the live directory")
+    planner.add_argument("--previous-index", type=Path, required=True, help="may be absent before the first release")
     args = parser.parse_args()
     if args.mode == "build":
         build(args.target, args.output)
         return
+    if args.mode == "plan":
+        path = args.previous_index
+        old = verify_index(path.read_bytes(), public_key("official"), "official") if path.exists() else None
+        fresh, withdrawn = pending(old)
+        changed = str(bool(fresh or withdrawn)).lower()
+        print(f"changed={changed}", *fresh)
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as stream:
+                stream.write(f"changed={changed}\n")
+        return
     require(args.run_id > 0 and 0 < args.attempt < 1000, "invalid workflow run")
-    require((args.previous_index is None) == (args.previous_public_key is None),
-            "previous index and public key must be supplied together")
-    key = credentials(args.demo)
-    previous_public = None
-    if args.previous_public_key:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        previous_public = Ed25519PublicKey.from_public_bytes(
-            base64.b64decode(args.previous_public_key.read_text(encoding="ascii").strip(), validate=True))
-    sign(args.input, args.output, key, f"plugins-{args.run_id}-{args.attempt}", args.serial,
-         args.previous_index.read_bytes() if args.previous_index else None, previous_public)
+    require(not (args.demo and args.previous_index), "a demo never extends the live directory")
+    key = credentials("official", args.demo)
+    old = None
+    if args.previous_index:
+        old = verify_index(args.previous_index.read_bytes(), public_key("official"), "official")
+    sign(args.input, args.output, key, f"plugins-{args.run_id}-{args.attempt}", old)
     if args.demo:
         (args.output / "demo.pub").write_text(b64(key.public_key().public_bytes_raw()), encoding="ascii")
 
