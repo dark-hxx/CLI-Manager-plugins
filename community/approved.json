@@ -1,6 +1,6 @@
 {
-  "GAMPA228/FarDock": {
-    "id": 1495738271,
+  "GAMPA228/clim-tapcode-plugin": {
+    "id": 1519299729,
     "native": true,
     "plugins": ["fardock.tap-code"]
   }
