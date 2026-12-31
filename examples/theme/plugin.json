@@ -1,0 +1,54 @@
+{
+  "id": "example.sunset-theme",
+  "name": "Sunset",
+  "version": "1.0.0",
+  "type": "resource",
+  "apiVersion": 1,
+  "entry": "main.json",
+  "description": "A warm theme in light and dark, with matching code and terminal colors.",
+  "permissions": [],
+  "requires": ["ui.themes.v1"],
+  "meta": {
+    "author": "CLI-Manager",
+    "category": "appearance",
+    "icon": "palette",
+    "keywords": ["主题", "配色", "theme", "example"],
+    "license": "MIT",
+    "repository": "https://github.com/dark-hxx/CLI-Manager-plugins",
+    "changelog": "首版：浅色与深色各一套。"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "sunset-light",
+        "title": "Sunset Light",
+        "description": "Only the three required colors. The app works out the rest.",
+        "appearance": "light",
+        "colors": {"background": "#fdf6f0", "text": "#3b2a26", "primary": "#b5523b"}
+      },
+      {
+        "id": "sunset-dark",
+        "title": "Sunset Dark",
+        "description": "Every group of colors, set by hand.",
+        "appearance": "dark",
+        "colors": {
+          "background": "#241c20", "sidebar": "#1d161a", "panel": "#2c2328", "border": "#43353c",
+          "text": "#f3e6e0", "secondary": "#cdb8b0", "muted": "#a18c86",
+          "accent": "#f0997d", "primary": "#b5523b", "onPrimary": "#ffffff",
+          "error": "#f07178", "success": "#a3be8c", "info": "#8fb8de"
+        },
+        "syntax": {
+          "keyword": "#f0997d", "type": "#8fb8de", "function": "#f2c57c", "number": "#d9a0c5",
+          "string": "#a3be8c", "comment": "#a18c86", "property": "#e8b9a8", "operator": "#cdb8b0"
+        },
+        "terminal": {
+          "background": "#241c20", "foreground": "#f3e6e0", "cursor": "#f0997d", "selection": "#5a4048",
+          "ansi": [
+            "#3a2e34", "#f07178", "#a3be8c", "#f2c57c", "#8fb8de", "#d9a0c5", "#88c0b8", "#e4d3cb",
+            "#7a656c", "#ff8b92", "#b8d3a1", "#ffd896", "#a6ccef", "#ebb6d9", "#a0d6ce", "#ffffff"
+          ]
+        }
+      }
+    ]
+  }
+}

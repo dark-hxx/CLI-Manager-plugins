@@ -1,0 +1,37 @@
+{
+  "id": "example.work-status",
+  "name": "Work status",
+  "version": "1.0.0",
+  "type": "declarative",
+  "apiVersion": 1,
+  "entry": "main.json",
+  "description": "Shows whether you are busy in the status bar. Click to switch.",
+  "permissions": [],
+  "requires": ["commands.v2"],
+  "meta": {
+    "author": "CLI-Manager",
+    "category": "productivity",
+    "icon": "activity",
+    "keywords": ["状态", "专注", "status", "example"],
+    "license": "MIT",
+    "repository": "https://github.com/dark-hxx/CLI-Manager-plugins",
+    "changelog": "首版：在忙碌与空闲之间切换。"
+  },
+  "contributes": {
+    "settings": [
+      {"key": "busy", "title": "Busy", "default": false}
+    ],
+    "commands": [
+      {"id": "switch", "title": "Switch work status", "icon": "activity", "action": {"toggle": "busy"}},
+      {"id": "tip", "title": "Show a tip", "icon": "zap", "action": {"notify": "Take a short break every 45 minutes."}}
+    ],
+    "menus": [
+      {"location": "plugin-card", "command": "switch"},
+      {"location": "plugin-menu", "command": "tip"},
+      {"location": "palette", "command": "switch"},
+      {"location": "palette", "command": "tip"},
+      {"location": "terminal.context", "command": "switch"}
+    ],
+    "statusBar": {"command": "switch", "setting": "busy", "text": "Busy", "offText": "Available"}
+  }
+}

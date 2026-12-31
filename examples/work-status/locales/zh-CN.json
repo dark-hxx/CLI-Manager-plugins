@@ -1,0 +1,10 @@
+{
+  "name": "工作状态",
+  "description": "在状态栏显示忙碌或空闲，点一下切换。",
+  "setting.busy": "忙碌",
+  "command.switch": "切换工作状态",
+  "command.tip": "显示提示",
+  "notify.tip": "每 45 分钟起来走动一下。",
+  "status.text": "忙碌",
+  "status.offText": "空闲"
+}
