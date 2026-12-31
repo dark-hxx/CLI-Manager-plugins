@@ -1,16 +1,20 @@
 # 原生插件的发布工作流。放到你仓库的 .github/workflows/publish.yml。
-# 推送标签 v1.0.0 就会在各平台打包、生成构建证明并建立 Release。没有构建证明的原生插件不会被收录。
+# 推送标签就会在各平台打包、生成构建证明并建立 Release。没有构建证明的原生插件不会被收录。
+# 标签里的版本要和 plugin.json 的 version 一致：
+#   仓库只有一个插件：v1.0.0
+#   仓库有多个插件：  插件目录名-v1.0.0，只发布这一个
 name: Publish plugin
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*', '*-v[0-9]*']
 
 permissions:
   contents: read
 
 env:
-  PLUGIN_DIR: .   # plugin.json 所在的目录
+  SINGLE: .       # 标签 v1.0.0 发布这个目录里的插件
+  MANY: plugins   # 标签 nord-theme-v1.0.0 发布 plugins/nord-theme
 
 jobs:
   build:
@@ -38,12 +42,23 @@ jobs:
           python-version: '3.13'
       - if: matrix.target == 'darwin-x64'
         run: rustup target add x86_64-apple-darwin
-      - name: Check the tag, then build and pack
+      - name: Find the plugin this tag is for
         shell: bash
         run: |
-          version=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$PLUGIN_DIR/plugin.json" | tr -d '\r')
-          test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::标签应为 v$version"; exit 1; }
-          python .clim/plugin-sdk/plugin.py pack "$PLUGIN_DIR" --output out --target ${{ matrix.target }}
+          if [[ ! "$GITHUB_REF_NAME" =~ ^(([A-Za-z0-9][A-Za-z0-9._-]*)-)?v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            echo "::error::标签应为 v1.0.0，或 插件目录名-v1.0.0"; exit 1
+          fi
+          name="${BASH_REMATCH[2]}" version="${BASH_REMATCH[3]}"
+          folder="${name:+$MANY/$name}"; folder="${folder:-$SINGLE}"
+          test -f "$folder/plugin.json" || { echo "::error::找不到 $folder/plugin.json"; exit 1; }
+          actual=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$folder/plugin.json" | tr -d '\r')
+          test "$actual" = "$version" || { echo "::error::标签写的是 $version，plugin.json 是 $actual"; exit 1; }
+          echo "FOLDER=$folder" >> "$GITHUB_ENV"
+          # 多插件仓库里，单个插件的发布不占用仓库的 Latest。
+          echo "LATEST=$([ -z "$name" ] && echo true || echo false)" >> "$GITHUB_ENV"
+      - name: Build and pack
+        shell: bash
+        run: python .clim/plugin-sdk/plugin.py pack "$FOLDER" --output out --target ${{ matrix.target }}
       - uses: actions/attest@v4
         with:
           subject-path: out/*.fdplug
@@ -68,4 +83,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" out/*.fdplug --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          latest=true; [[ "$GITHUB_REF_NAME" == v[0-9]* ]] || latest=false
+          gh release create "$GITHUB_REF_NAME" out/*.fdplug --title "$GITHUB_REF_NAME" --latest="$latest" --generate-notes

@@ -1,7 +1,10 @@
 """Offline scanner tests against an in-memory GitHub."""
 import base64
 import io
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -37,6 +40,7 @@ class Hub:
     def __init__(self):
         self.repos, self.releases, self.files = {}, {}, {}
         self.hidden, self.down, self.fetched, self.total = set(), set(), [], None
+        self.recent = scan.RECENT
         self.proven = set()
 
     def add(self, name, *packages, tag="v1.0.0", number=None, **changes):
@@ -69,7 +73,15 @@ class Hub:
             raise Unavailable("HTTP 502")
         if name not in self.repos:
             raise Missing("HTTP 404")
-        return self.releases[name] if url.path.endswith("/releases") else self.repos[name]
+        if "/releases/tags/" in url.path:
+            tag = url.path.rsplit("/", 1)[1]
+            if f"{name}@{tag}" in self.down:
+                raise Unavailable("HTTP 502")
+            for release in self.releases[name]:
+                if release["tag_name"] == tag:
+                    return release
+            raise Missing("HTTP 404")
+        return self.releases[name][:self.recent] if url.path.endswith("/releases") else self.repos[name]
 
     def fetch(self, url, size):
         self.fetched.append(url)
@@ -133,6 +145,38 @@ class ScanTests(unittest.TestCase):
         self.hub.release("alice/nord", "v1.9.0", package("alice.nord", "1.9.0"))
         self.scan()
         self.assertEqual(set(self.listed()), {("alice.nord", "1.10.0")})
+
+    def test_one_repository_can_hold_many_plugins(self):
+        self.hub.add("alice/tools", package("alice.nord"), package("alice.dusk"), tag="first")
+        self.hub.release("alice/tools", "notes-v0.1.0", package("alice.notes", "0.1.0"))
+        self.hub.release("alice/tools", "nord-v1.1.0", package("alice.nord", "1.1.0"))
+        self.assertEqual(self.scan().problems, {})
+        self.assertEqual({k: e["tag"] for k, e in self.listed().items()}, {
+            ("alice.nord", "1.1.0"): "nord-v1.1.0", ("alice.dusk", "1.0.0"): "first",
+            ("alice.notes", "0.1.0"): "notes-v0.1.0"})
+
+    def test_a_plugin_at_rest_stays_while_its_repository_moves_on(self):
+        self.hub.recent = 3
+        self.hub.add("alice/tools", package("alice.nord", "2.0.0"), tag="nord-v2.0.0")
+        self.scan()
+        listed = self.live["entries"]
+        for number in range(5):
+            self.hub.release("alice/tools", f"app-{number}", ("app.zip", b"x"))
+        self.scan()
+        self.assertEqual((self.live["entries"], self.hub.fetched), (listed, []))
+        # A fix for an old line does not take the newer version's place.
+        self.hub.release("alice/tools", "nord-v1.0.1", package("alice.nord", "1.0.1"))
+        self.scan()
+        self.assertEqual(set(self.listed()), {("alice.nord", "2.0.0")})
+        # Not being able to ask is not an answer; a deleted release is.
+        self.hub.releases["alice/tools"].pop(0)
+        self.hub.down = {"alice/tools@nord-v2.0.0"}
+        self.scan()
+        self.assertEqual(set(self.listed()), {("alice.nord", "2.0.0")})
+        self.hub.down = set()
+        self.hub.releases["alice/tools"] = self.hub.releases["alice/tools"][:-1]
+        self.scan()
+        self.assertEqual(self.listed(), {})
 
     def test_a_failed_read_keeps_what_is_listed(self):
         self.hub.add("alice/nord", package("alice.nord"))
@@ -276,6 +320,49 @@ class ScanTests(unittest.TestCase):
             scan.ask(type("Args", (), {"report": report}))
         self.assertEqual([b["title"] for b in sent], ["待批准的原生插件：alice/tool"])
         self.assertIn('"id": 77', sent[0]["body"])
+
+
+class TemplateTests(unittest.TestCase):
+    """The workflows authors copy. Run the step that turns a tag into a plugin folder."""
+
+    def step(self, name):
+        text = (store.ROOT / "community/template" / name).read_text(encoding="utf8")
+        block = text.split("      - name: Find the plugin this tag is for\n", 1)[1]
+        lines = block.split("        run: |\n", 1)[1].split("\n")
+        body = []
+        for line in lines:
+            if line and not line.startswith(" " * 10):
+                break
+            body.append(line[10:])
+        return "\n".join(body)
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs bash")
+    def test_a_tag_picks_its_plugin_and_must_match_the_version(self):
+        self.assertEqual(self.step("publish-data.yml"), self.step("publish-native.yml"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            # setup-python provides `python`; not every machine that runs this test has that name.
+            tools = Path(tmp) / "bin"
+            tools.mkdir()
+            (tools / "python").symlink_to(sys.executable)
+            for folder, version in ((".", "1.0.0"), ("plugins/nord", "1.2.0"), ("plugins/dusk-v2", "0.1.0-beta")):
+                (root / folder).mkdir(parents=True, exist_ok=True)
+                (root / folder / "plugin.json").write_text(f'{{"version": "{version}"}}')
+
+            def run(tag):
+                env = root / "env"
+                env.write_text("")
+                done = subprocess.run(["bash", "-eo", "pipefail", "-c", self.step("publish-data.yml")], cwd=root,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={
+                                          "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_ENV": str(env),
+                                          "SINGLE": ".", "MANY": "plugins"})
+                return done.returncode == 0, env.read_text().split()
+
+            self.assertEqual(run("v1.0.0"), (True, ["FOLDER=.", "LATEST=true"]))
+            self.assertEqual(run("nord-v1.2.0"), (True, ["FOLDER=plugins/nord", "LATEST=false"]))
+            self.assertEqual(run("dusk-v2-v0.1.0-beta"), (True, ["FOLDER=plugins/dusk-v2", "LATEST=false"]))
+            for bad in ("v1.0.1", "nord-v1.0.0", "other-v1.0.0", "../nord-v1.2.0", "nightly", "nord-vnext"):
+                self.assertEqual(run(bad), (False, []), bad)
 
 
 if __name__ == "__main__":
