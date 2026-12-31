@@ -1,0 +1,37 @@
+# 主题包和声明式插件的发布工作流。放到你仓库的 .github/workflows/publish.yml。
+# 推送标签 v1.0.0 就会打包并建立 Release，标签要和 plugin.json 的 version 一致。
+name: Publish plugin
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  PLUGIN_DIR: .   # plugin.json 所在的目录
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: dark-hxx/CLI-Manager
+          ref: clim-gpui
+          path: .clim
+          sparse-checkout: plugin-sdk
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Check the tag, then pack
+        run: |
+          version=$(python -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf8"))["version"])' "$PLUGIN_DIR/plugin.json")
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::标签应为 v$version"; exit 1; }
+          python .clim/plugin-sdk/plugin.py pack "$PLUGIN_DIR" --output "$RUNNER_TEMP/out"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/*.fdplug --title "$GITHUB_REF_NAME" --generate-notes

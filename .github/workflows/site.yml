@@ -1,0 +1,50 @@
+name: Store page
+
+on:
+  workflow_run:
+    workflows: ['Release official plugins', 'Scan community plugins']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-page
+  cancel-in-progress: true
+
+jobs:
+  page:
+    # Turn on Settings → Pages → Source: GitHub Actions first, then set this variable.
+    if: vars.PLUGIN_SITE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - name: Render the verified directories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B marketplace/publish.py fetch --channel official --output official.json
+          python -I -B marketplace/publish.py fetch --channel community --output community.json
+          python -I -B marketplace/page.py --official official.json --community community.json \
+            --repository "$GITHUB_REPOSITORY" --output site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,121 @@
+name: Scan community plugins
+
+# GitHub starts scheduled runs late and skips many of them, so hourly here means a few times a
+# day. The minute avoids the crowded top of the hour.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  push:
+    branches: [main]
+    paths: ['community/*.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community-directory
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    # Forks inherit the schedule; only a repository that has set this variable scans.
+    if: vars.PLUGIN_COMMUNITY == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      # A run cut off between the two copies is repaired by publishing once more.
+      changed: ${{ steps.scan.outputs.changed == 'true' || steps.live.outputs.stale == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - name: Fetch and verify the live directory
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir work
+          python -I -B marketplace/publish.py fetch --channel community --output work/live.json
+      - name: Read tagged repositories (no signing key here)
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B marketplace/scan.py scan --previous work/live.json --output work/found.json --report work/report.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scan-${{ github.run_attempt }}
+          path: work/
+          retention-days: 3
+
+  publish:
+    needs: scan
+    if: needs.scan.outputs.changed == 'true'
+    environment: plugin-community
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - uses: actions/download-artifact@v8
+        with:
+          name: scan-${{ github.run_attempt }}
+          path: work
+      - name: Sign the directory
+        env:
+          PLUGIN_STORE_PRIVATE_KEY: ${{ secrets.PLUGIN_COMMUNITY_PRIVATE_KEY }}
+        run: python -I -B marketplace/scan.py sign --previous work/live.json --input work/found.json --output signed
+      - name: Advance the directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B marketplace/publish.py community
+
+  attend:
+    needs: [scan, publish]
+    if: always() && needs.scan.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Keep GitHub from pausing the schedule after 60 quiet days
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/scan.yml/enable"
+      - if: needs.scan.result == 'success'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: needs.scan.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: scan-${{ github.run_attempt }}
+          path: work
+      - name: Ask about native plugins that wait for approval
+        if: needs.scan.result == 'success'
+        run: |
+          python3 -m pip install --quiet --break-system-packages cryptography==46.0.3 --only-binary=:all:
+          python3 -I -B marketplace/scan.py ask --report work/report.json
+      - name: Report three failures in a row, once
+        if: needs.scan.result == 'failure' || needs.publish.result == 'failure'
+        run: |
+          failed=$(gh run list --workflow scan.yml --status completed --limit 2 --json conclusion --jq '[.[]|select(.conclusion=="failure")]|length')
+          open=$(gh issue list --state open --search 'in:title 社区插件扫描连续失败' --json number --jq length)
+          if [ "$failed" = 2 ] && [ "$open" = 0 ]; then
+            gh issue create --title '社区插件扫描连续失败' --body "目录停在上一份，已收录的插件不受影响。最近一次：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi

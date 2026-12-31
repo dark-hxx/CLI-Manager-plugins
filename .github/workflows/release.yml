@@ -1,0 +1,116 @@
+name: Release official plugins
+
+# Merging a new plugin version to main starts a release. It stops before signing until a
+# reviewer of the plugin-release environment approves it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/**'
+      - 'marketplace/catalog.json'
+      - 'marketplace/revoked.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-directory
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # A run cut off between the two copies is repaired by publishing once more.
+      changed: ${{ steps.plan.outputs.changed == 'true' || steps.plan.outputs.stale == 'true' }}
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - run: python -I -B marketplace/test_store.py
+      - run: python -I -B marketplace/store.py build --output unsigned
+      - name: Compare with the live directory
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B marketplace/publish.py fetch --channel official --output live.json
+          python -I -B marketplace/store.py plan --previous-index live.json
+          echo "digest=$(sha256sum unsigned/*.fdplug | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum unsigned/*.fdplug >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned
+          path: unsigned/*.fdplug
+          if-no-files-found: error
+          retention-days: 3
+
+  sign:
+    needs: build
+    if: needs.build.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+    environment: plugin-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned
+          path: unsigned
+      - name: Match every package to the approved build
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        run: test "$(sha256sum unsigned/*.fdplug | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+      - name: Fetch and verify the live directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B marketplace/publish.py fetch --channel official --output live.json
+      - name: Sign new packages and the directory
+        env:
+          PLUGIN_STORE_PRIVATE_KEY: ${{ secrets.PLUGIN_STORE_PRIVATE_KEY }}
+        run: |
+          previous=(); test -f live.json && previous=(--previous-index live.json)
+          python -I -B marketplace/store.py sign --input unsigned --output signed \
+            --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" "${previous[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-${{ github.run_attempt }}
+          path: signed/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: "python -m pip install cryptography==46.0.3 --only-binary=:all:"
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-${{ github.run_attempt }}
+          path: signed
+      - name: Upload packages, then advance the directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B marketplace/publish.py official --tag "plugins-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

@@ -1,124 +1,126 @@
-"""Publish verified snapshots from reviewed sources to an explicit GitHub repository."""
-import base64
+"""Publish a signed directory, and the official packages it adds, to this repository's Releases.
+
+Each directory is kept twice: on its fixed Release, which the desktop asks first, and on the
+`dist` branch, which raw.githubusercontent.com and jsDelivr serve when the Release can't be reached.
+"""
+import argparse
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from store import INDEX_BOUND, PACKAGE_BOUND, digest, loads, regular, require, revocations, sources
+import github
+from store import CHANNELS, PACKAGE_BOUND, digest, public_key, regular, require, revocations, verify_index
 
-SOURCE_REPOSITORY = "dark-hxx/CLI-Manager-plugins"
-STABLE = "plugin-store-v2"
-LEGACY = "plugin-store-v1"
-
-
-def gh(*args):
-    return subprocess.check_output(["gh", *args])
-
-
-def check_repository(repository):
-    require(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}", repository)
-            and repository.split("/")[1] not in (".", "..") and not repository.lower().endswith(".git"),
-            "expected a GitHub repository in owner/name form")
-
-
-def download(repository, tag, name):
-    return gh("release", "download", tag, "--repo", repository, "--pattern", name, "--output", "-")
-
-
-def create(tag, files, repository, target, sha):
-    gh("release", "create", tag, "--repo", repository, "--target", target, "--prerelease", "--latest=false",
-       "--title", tag, "--notes", f"Plugin store · source {SOURCE_REPOSITORY}@{sha}", *map(str, files))
-
-
-def verify(raw, public):
-    from store import verify_index
-    return verify_index(raw, public)
+MIRROR = "dist"
 
 
 def compare(old, new):
-    require(new["serial"] > old["serial"], "refusing catalog rollback or replay")
+    require(new["serial"] > old["serial"], "refusing directory rollback or replay")
     require(revocations(old["revoked"]) <= revocations(new["revoked"]), "lost revocation")
-    published = {e["asset"]: e["manifest"] for e in old["entries"]}
+    published = {e["asset"]: e for e in old["entries"]}
     for entry in new["entries"]:
-        existing = published.get(entry["asset"])
-        require(existing is None or existing == entry["manifest"],
-                "release contents changed; bump the plugin version")
+        before = published.get(entry["asset"])
+        require(before is None or before["sha256"] == entry["sha256"],
+                f"{entry['asset']}: release contents changed; bump the plugin version")
 
 
-def publish(directory, sha, tag, serial, bootstrap, public, *, repository):
-    check_repository(repository)
-    require(not bootstrap, "bootstrap is disabled: a verified current v2 index is required")
-    # Inputs include neither user-selected URL nor paths from unverified archives.
-    raw = (directory / "index.json").read_bytes()
-    new = verify(raw, public)
-    # Older clients deserialize every manifest before checking capabilities.
-    # Even a single commands.v2 package would invalidate their entire catalog.
-    require(STABLE == "plugin-store-v2" or not any("commands.v2" in entry["manifest"].get("requires", [])
-                    for entry in new["entries"]),
-            "commands.v2 requires a separate catalog; refusing to break plugin-store-v1")
-    expected = sources()
-    packaged = {e["asset"] for e in new["entries"] if e["tag"] == tag}
-    require(new["serial"] == serial and set(expected) <= packaged,
-            "snapshot is missing one or more reviewed plugin packages")
-    assets = [directory / "index.json"]
-    for entry in new["entries"]:
+def current(repo, channel, public):
+    """The live directory as verified bytes, or None only when this channel was never published.
+
+    A replacement cut off half way leaves the Release without its file. The branch copy
+    then stands in, so the serial never starts over.
+    """
+    tag = CHANNELS[channel]
+    assets = github.release_assets(repo, tag)
+    if assets and "index.json" in assets:
+        raw = github.asset(repo, tag, "index.json")
+    else:
+        raw = github.branch_file(repo, MIRROR, f"{channel}/index.json")
+        require(raw is not None or assets is None,
+                f"{tag} has no index.json and {MIRROR} has no copy: restore one by hand")
+    if raw is not None:
+        verify_index(raw, public, channel)
+    return raw
+
+
+def advance(repo, channel, path, public, target):
+    """Point the fixed Release, then the branch, at a newer directory. Returns nothing on success."""
+    tag = CHANNELS[channel]
+    raw = path.read_bytes()
+    new = verify_index(raw, public, channel)
+    previous = current(repo, channel, public)
+    if previous is not None:
+        compare(verify_index(previous, public, channel), new)
+    if github.release_assets(repo, tag) is None:
+        github.run("release", "create", tag, "--repo", repo, "--target", target, "--prerelease",
+                   "--latest=false", "--title", tag, "--notes",
+                   f"The signed {channel} plugin directory. Desktop builds read this file; do not edit it.",
+                   str(path))
+    else:
+        # --clobber deletes before it uploads. The branch still holds the previous copy meanwhile.
+        github.run("release", "upload", tag, "--repo", repo, str(path), "--clobber")
+    require(github.asset(repo, tag, "index.json") == raw, "index readback failed: inspect the Release")
+    mirror(repo, channel, raw, new["serial"])
+
+
+def mirror(repo, channel, raw, serial):
+    path = f"{channel}/index.json"
+    if github.branch_file(repo, MIRROR, path) == raw:
+        return
+    github.commit_files(repo, MIRROR, {path: raw}, f"{channel}: #{serial}")
+    require(github.branch_file(repo, MIRROR, path) == raw, "branch readback failed")
+
+
+def official(repo, directory, tag, sha, public):
+    index = directory / "index.json"
+    doc = verify_index(index.read_bytes(), public, "official")
+    require(re.fullmatch(r"plugins-[0-9]{1,20}-[0-9]{1,3}", tag), "invalid snapshot tag")
+    files = []
+    for entry in doc["entries"]:
         if entry["tag"] != tag:
             continue
         path = directory / entry["asset"]
         require(regular(path) == entry["size"] <= PACKAGE_BOUND
                 and digest(path.read_bytes()) == entry["sha256"], "snapshot mismatch")
-        assets.append(path)
-    require(gh("api", f"repos/{SOURCE_REPOSITORY}/git/ref/heads/main",
-               "--jq", ".object.sha").decode().strip() == sha,
-            "branch advanced during approval: run again from the new tip")
-    target = sha
-    if repository != SOURCE_REPOSITORY:
-        # A separate release repository does not contain the reviewed source commit.
-        name = gh("api", f"repos/{repository}", "--jq", ".full_name").decode().strip()
-        require(name == repository, "release repository moved or renamed; check the configured target")
-        target = gh("api", f"repos/{repository}/commits/HEAD", "--jq", ".sha").decode().strip()
-        require(re.fullmatch("[0-9a-f]{40}", target), "release repository needs an initial commit")
-    previous = download(repository, STABLE, "index.json")
-    old = verify(previous, public)
-    compare(old, new)
-    # Never replace old snapshot assets. Only advance the current index after all downloads match.
-    create(tag, assets, repository, target, sha)
-    for path in assets:
-        require(download(repository, tag, path.name) == path.read_bytes(), "published bytes differ")
-    require(download(repository, STABLE, "index.json") == previous, "index changed during upload")
-    try:
-        gh("release", "upload", STABLE, "--repo", repository, str(assets[0]), "--clobber")
-    except subprocess.CalledProcessError:
-        # --clobber can delete the old asset before failing. Restore only into an empty slot.
-        with tempfile.TemporaryDirectory() as d:
-            original = Path(d) / "index.json"
-            original.write_bytes(previous)
-            gh("release", "upload", STABLE, "--repo", repository, str(original))
-        raise
-    require(download(repository, STABLE, "index.json") == raw, "index readback failed: inspect both Releases")
+        files.append(path)
+    require({p.name for p in directory.iterdir()} == {"index.json", *(p.name for p in files)},
+            "unexpected file in the signed output")
+    if files:
+        github.run("release", "create", tag, "--repo", repo, "--target", sha, "--prerelease", "--latest=false",
+                   "--title", tag, "--notes", f"Plugin packages built from {repo}@{sha}", *map(str, files))
+        for path in files:
+            require(github.asset(repo, tag, path.name) == path.read_bytes(), "published bytes differ")
+    advance(repo, "official", index, public, sha)
 
 
 def main():
-    env = os.environ
-    require(env.get("GITHUB_REPOSITORY") == SOURCE_REPOSITORY and env.get("GITHUB_REF") == "refs/heads/main"
-            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "unexpected publication context")
-    repository = env.get("PLUGIN_STORE_REPOSITORY", "")
-    check_repository(repository)
-    require(env.get("CONFIRM_REPOSITORY") == repository, "release repository was not confirmed")
-    require(env.get("BOOTSTRAP") != "true", "bootstrap is disabled for the existing v2 store")
-    require(env.get("GH_TOKEN"), "missing release repository authorization")
-    public = Ed25519PublicKey.from_public_bytes(base64.b64decode(env["CLI_MANAGER_PLUGIN_PUBLIC_KEY"], validate=True))
-    attempt = int(env["GITHUB_RUN_ATTEMPT"])
-    directory = Path("signed")
-    serial = verify((directory / "index.json").read_bytes(), public)["serial"]
-    publish(directory, env["GITHUB_SHA"], f"plugins-{int(env['GITHUB_RUN_ID'])}-{attempt}",
-            serial, False, public, repository=repository)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["fetch", "official", "community"])
+    parser.add_argument("--channel", choices=list(CHANNELS), help="for fetch")
+    parser.add_argument("--directory", type=Path, default=Path("signed"))
+    parser.add_argument("--output", type=Path, help="for fetch: where to put the live directory, if there is one")
+    parser.add_argument("--tag")
+    args = parser.parse_args()
+    repo = github.repository(os.environ["GITHUB_REPOSITORY"])
+    if args.action == "fetch":
+        raw = current(repo, args.channel, public_key(args.channel))
+        stale = raw is not None and github.branch_file(repo, MIRROR, f"{args.channel}/index.json") != raw
+        if raw is not None:
+            args.output.write_bytes(raw)
+        print(f"{args.channel}: {'none yet' if raw is None else 'verified'}{', branch copy behind' if stale else ''}")
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as stream:
+                stream.write(f"stale={str(stale).lower()}\n")
+        return
+    require(os.environ.get("GITHUB_REF") == "refs/heads/main", "publish from main only")
+    sha = os.environ["GITHUB_SHA"]
+    public = public_key(args.action)
+    if args.action == "official":
+        official(repo, args.directory, args.tag, sha, public)
+    else:
+        advance(repo, "community", args.directory / "index.json", public, sha)
 
 
 if __name__ == "__main__":

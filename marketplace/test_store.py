@@ -3,7 +3,6 @@ import base64
 from copy import deepcopy
 from pathlib import Path
 import sys
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,8 +12,59 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import store
+import github
+import page
 import publish
+import store
+
+REPO = "demo/store"
+
+
+class FakeGitHub:
+    """Releases and one branch in memory, behind the same calls publish.py makes."""
+
+    def __init__(self):
+        self.releases, self.branch, self.log = {}, {}, []
+        self.break_upload = self.break_branch = False
+
+    def run(self, *args, stdin=None):
+        assert args[args.index("--repo") + 1] == REPO
+        verb, tag = args[1], args[2]
+        files = {Path(a).name: Path(a).read_bytes() for a in args[3:] if Path(a).is_file()}
+        self.log.append((verb, tag, sorted(files)))
+        if verb == "create":
+            assert tag not in self.releases and "--prerelease" in args and "--latest=false" in args
+            self.releases[tag] = files
+        elif verb == "upload":
+            assert "--clobber" in args
+            self.releases[tag].pop("index.json", None)
+            if self.break_upload:
+                raise github.Unavailable("cut off")
+            self.releases[tag].update(files)
+        else:
+            raise AssertionError(args)
+
+    def release_assets(self, repo, tag):
+        return set(self.releases[tag]) if tag in self.releases else None
+
+    def asset(self, repo, tag, name):
+        return self.releases[tag][name]
+
+    def branch_file(self, repo, branch, path):
+        assert branch == "dist"
+        return self.branch.get(path)
+
+    def commit_files(self, repo, branch, files, message):
+        if self.break_branch:
+            raise github.Unavailable("cut off")
+        self.branch.update(files)
+
+    def patch(self, case):
+        for name in ("run", "release_assets", "asset", "branch_file", "commit_files"):
+            override = patch.object(github, name, getattr(self, name))
+            override.start()
+            case.addCleanup(override.stop)
+        return self
 
 
 class ReleaseTests(unittest.TestCase):
@@ -26,322 +76,216 @@ class ReleaseTests(unittest.TestCase):
         override = patch.object(store, "ROOT", root)
         override.start()
         self.addCleanup(override.stop)
-        plugin = root / "plugins" / "demo.cards"
-        (plugin / "payload").mkdir(parents=True)
-        (plugin / "payload/cards.json").write_bytes(b"{}")
-        template = {"id": "demo.cards", "version": "1.0.0", "type": "declarative", "name": "Cards",
-                    "apiVersion": 1, "entry": "cards.json"}
-        (plugin / "plugin.json").write_bytes(store.encode(template))
+        self.template = {"id": "demo.cards", "version": "1.0.0", "type": "declarative", "name": "Cards",
+                         "apiVersion": 1, "entry": "cards.json"}
+        self.write(self.template)
         (root / "marketplace/revoked.json").write_bytes(b"[]")
         (root / "marketplace/catalog.json").write_bytes(store.encode({"demo.cards": {}}))
-        self.inputs = root / "inputs"
-        self.outputs = root / "signed"
         self.key = Ed25519PrivateKey.generate()
         self.public = self.key.public_key()
-        store.build("universal", self.inputs)
-        self.asset = next(self.inputs.iterdir())
-        self.tag = "plugins-123-1"
-        self.previous_key = self.key
-        self.previous_public = self.public
+        self.runs = 0
 
-    def sign(self, previous=None):
-        store.sign(self.inputs, self.outputs, self.key, self.tag, 1001,
-                   previous, self.previous_public if previous is not None else None)
+    def write(self, template, data=b"{}"):
+        plugin = self.root / "plugins" / template["id"]
+        (plugin / "payload").mkdir(parents=True, exist_ok=True)
+        (plugin / "payload/cards.json").write_bytes(data)
+        (plugin / "plugin.json").write_bytes(store.encode(template))
 
-    def previous_index(self, revoked=()):
-        payload = store.encode({"schema": 1, "serial": 8000, "entries": [
-            {"asset": "fardock.tap-code-0.11.1-windows-x64.fdplug", "tag": "plugins-52274029100-1",
-             "size": 1234, "sha256": "a" * 64,
-             "manifest": {"id": "fardock.tap-code", "version": "0.11.1", "type": "native",
-                          "files": {"bin/plugin.exe": "b" * 64}}}
-        ], "revoked": list(revoked)})
-        return store.encode({"payload": store.b64(payload),
-                             "signature": store.b64(self.previous_key.sign(payload))})
+    def revoke(self, *versions):
+        (self.root / "marketplace/revoked.json").write_bytes(
+            store.encode([{"id": "demo.cards", "version": v} for v in versions]))
 
-    def test_bootstrap_is_disabled_for_existing_market(self):
-        self.sign()
-        with patch.object(publish, "gh") as gh, self.assertRaisesRegex(ValueError, "bootstrap is disabled"):
-            publish.publish(self.outputs, "local", self.tag, 1001, True, self.public,
-                            repository=publish.SOURCE_REPOSITORY)
-        gh.assert_not_called()
+    def release(self, old=None):
+        """Build and sign what the sources hold now. Returns the output folder, its tag and directory."""
+        self.runs += 1
+        inputs, outputs = self.root / f"in{self.runs}", self.root / f"out{self.runs}"
+        store.build("universal", inputs)
+        tag = f"plugins-{self.runs}-1"
+        store.sign(inputs, outputs, self.key, tag, old)
+        return outputs, tag, store.verify_index((outputs / "index.json").read_bytes(), self.public, "official")
 
-    def test_store_rejects_native_plugins_and_nonempty_catalog_options(self):
-        native = self.root / "plugins" / "demo.native"
-        (native / "payload").mkdir(parents=True)
-        (native / "payload/plugin.json").write_bytes(b"{}")
-        (native / "plugin.json").write_bytes(store.encode({
-            "id": "demo.native", "version": "1.0.0", "type": "native", "name": "Sample", "apiVersion": 1
-        }))
-        path = self.root / "marketplace/catalog.json"
-        path.write_bytes(store.encode({"demo.native": {}}))
+    def test_first_directory_and_package_are_signed(self):
+        outputs, tag, doc = self.release()
+        self.assertEqual((doc["schema"], doc["channel"], doc["serial"]), (3, "official", 1))
+        item, = doc["entries"]
+        path = outputs / item["asset"]
+        self.assertEqual((item["tag"], item["sha256"]), (tag, store.digest(path.read_bytes())))
+        with zipfile.ZipFile(path) as z:
+            proof = store.loads(z.read("signature.json"))
+            self.public.verify(base64.b64decode(proof["signature"]), z.read("manifest.json"))
+        raw = (outputs / "index.json").read_bytes()
+        with self.assertRaises(InvalidSignature):
+            store.verify_index(raw, Ed25519PrivateKey.generate().public_key(), "official")
+        with self.assertRaisesRegex(ValueError, "unsupported directory"):
+            store.verify_index(raw, self.public, "community")
+
+    def test_only_new_versions_are_released_and_old_ones_stay_as_published(self):
+        _, _, first = self.release()
+        self.assertEqual(store.pending(first), ([], False))
+        outputs, _, same = self.release(first)
+        self.assertEqual([p.name for p in outputs.iterdir()], ["index.json"])
+        self.assertEqual(same["entries"], first["entries"])
+        self.write(dict(self.template, version="1.1.0"), b'{"new":true}')
+        self.assertEqual(store.pending(first), (["demo.cards-1.1.0-universal.fdplug"], False))
+        outputs, _, second = self.release(first)
+        self.assertEqual(second["serial"], 2)
+        self.assertEqual([e["manifest"]["version"] for e in second["entries"]], ["1.1.0", "1.0.0"])
+        self.assertEqual(second["entries"][1], first["entries"][0])
+
+    def test_changed_plugin_needs_a_new_version(self):
+        _, _, first = self.release()
+        self.write(self.template, b'{"edited":true}')
+        with self.assertRaisesRegex(ValueError, "without a version bump"):
+            store.pending(first)
+        self.write(dict(self.template, name="Renamed"))
+        with self.assertRaisesRegex(ValueError, "without a version bump"):
+            self.release(first)
+
+    def test_revoked_versions_leave_and_are_never_forgotten(self):
+        _, _, first = self.release()
+        self.revoke("1.0.0")
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            store.sources()
+        self.write(dict(self.template, version="1.0.1"))
+        self.assertTrue(store.pending(first)[1])
+        _, _, second = self.release(first)
+        self.assertEqual([e["manifest"]["version"] for e in second["entries"]], ["1.0.1"])
+        self.revoke()
+        with self.assertRaisesRegex(ValueError, "must be retained"):
+            self.release(second)
+
+    def test_store_rejects_native_plugins_and_catalog_options(self):
+        self.write({"id": "demo.native", "version": "1.0.0", "type": "native", "name": "Sample", "apiVersion": 1})
+        (self.root / "marketplace/catalog.json").write_bytes(store.encode({"demo.native": {}}))
         with self.assertRaisesRegex(ValueError, "data-only"):
             store.build("universal", self.root / "native-output")
         with self.assertRaisesRegex(ValueError, "empty objects"):
             store.source_folder("demo.native", {"targets": ["windows-x64"]})
 
-    def test_locale_inputs_are_reviewed_before_signing(self):
-        folder = self.root / "plugins" / "demo.cards" / "locales"
+    def test_locales_are_part_of_the_reviewed_source(self):
+        folder = self.root / "plugins/demo.cards/locales"
         folder.mkdir()
-        path = folder / "zh-CN.json"
-        path.write_bytes(store.encode({"name": "卡片"}))
-        self.inputs = self.root / "localized"
-        store.build("universal", self.inputs)
+        (folder / "zh-CN.json").write_bytes(store.encode({"name": "卡片"}))
+        store.build("universal", self.root / "localized")
         template = next(iter(store.sources().values()))
         self.assertEqual(template["meta"]["locales"]["zh-CN"]["name"], "卡片")
-        package = next(self.inputs.iterdir())
+        package = next((self.root / "localized").iterdir())
         store.inspect(package, template)
-        path.write_bytes(store.encode({"name": "修改"}))
+        (folder / "zh-CN.json").write_bytes(store.encode({"name": "修改"}))
         with self.assertRaises(ValueError):
             store.inspect(package, next(iter(store.sources().values())))
 
-    def test_signed_snapshot_and_serial(self):
-        self.sign()
-        raw = (self.outputs / "index.json").read_bytes()
-        doc = publish.verify(raw, self.public)
-        path = self.outputs / self.asset.name
-        item, = doc["entries"]
-        self.assertEqual(item["sha256"], store.digest(path.read_bytes()))
-        with zipfile.ZipFile(path) as z:
-            proof = store.loads(z.read("signature.json"))
-            self.public.verify(base64.b64decode(proof["signature"]), z.read("manifest.json"))
-        with self.assertRaises(InvalidSignature):
-            publish.verify(raw, Ed25519PrivateKey.generate().public_key())
-        with self.assertRaisesRegex(ValueError, "rollback"):
-            publish.compare(doc, doc)
-        newer = dict(doc, serial=2001)
-        publish.compare(doc, newer)
-        with self.assertRaisesRegex(ValueError, "lost revocation"):
-            publish.compare(dict(doc, revoked=[{"id": "demo.foo", "version": "1.0.0"}]), newer)
-        changed = deepcopy(newer)
-        changed["entries"][0]["manifest"]["name"] = "Changed"
-        with self.assertRaisesRegex(ValueError, "bump"):
-            publish.compare(doc, changed)
+    def test_tampered_builds_are_never_signed(self):
+        def rebuild(change):
+            self.runs += 1
+            inputs = self.root / f"bad{self.runs}"
+            store.build("universal", inputs)
+            path = next(inputs.iterdir())
+            with zipfile.ZipFile(path) as z:
+                m, data = store.loads(z.read("manifest.json")), z.read("cards.json")
+            path.unlink()
+            with zipfile.ZipFile(path, "w") as z:
+                change(z, m, data)
+            return inputs
 
-    def test_refuse_unreviewed_content_even_with_valid_hash(self):
-        with zipfile.ZipFile(self.asset) as z:
-            m = store.loads(z.read("manifest.json"))
-        m["files"]["cards.json"] = store.digest(b'{"extra":true}')
-        with zipfile.ZipFile(self.asset, "w") as z:
+        def extra(z, m, _):
+            data = b'{"extra":true}'
+            m["files"]["cards.json"] = store.digest(data)
             z.writestr("manifest.json", store.encode(m))
-            z.writestr("cards.json", b'{"extra":true}')
-        with self.assertRaisesRegex(ValueError, "reviewed source"):
-            self.sign()
+            z.writestr("cards.json", data)
 
-    def test_new_snapshot_preserves_unmanaged_current_market_entries(self):
-        previous = self.previous_index([{"id": "demo.retired", "version": "1.0.0"}])
-        (self.root / "marketplace/revoked.json").write_text(
-            '[{"id":"demo.retired","version":"1.0.0"}]', encoding="utf8")
-        output = self.root / "merged"
-        store.sign(self.inputs, output, self.key, "plugins-456-1", 9001,
-                   previous, self.previous_public)
-        doc = publish.verify((output / "index.json").read_bytes(), self.public)
-        self.assertEqual(doc["serial"], 9001)
-        self.assertEqual(doc["revoked"], [{"id": "demo.retired", "version": "1.0.0"}])
-        self.assertEqual({entry["manifest"]["id"] for entry in doc["entries"]},
-                         {"demo.cards", "fardock.tap-code"})
-        old_entry = next(entry for entry in doc["entries"] if entry["manifest"]["id"] == "fardock.tap-code")
-        old_doc = publish.verify(previous, self.previous_public)
-        self.assertEqual(old_entry, old_doc["entries"][0])
-
-    def test_merge_rejects_rollback_and_revocation_loss(self):
-        previous = self.previous_index([{"id": "demo.retired", "version": "1.0.0"}])
-        with self.assertRaisesRegex(ValueError, "serial"):
-            store.sign(self.inputs, self.root / "rollback", self.key, "plugins-456-1", 8000,
-                       previous, self.previous_public)
-        (self.root / "marketplace/revoked.json").write_bytes(b"[]")
-        with self.assertRaisesRegex(ValueError, "revocations"):
-            store.sign(self.inputs, self.root / "revocation-loss", self.key, "plugins-456-1", 9001,
-                       previous, self.previous_public)
-
-    def test_native_rebuild_requires_new_version_only_if_payload_changed(self):
-        entry = {"asset": "demo.tool-1.0.0-windows-x64.fdplug", "sha256": "a" * 64,
-                 "manifest": {"type": "native", "files": {"bin/plugin.exe": "b" * 64}}}
-        old = {"serial": 1, "entries": [entry], "revoked": []}
-        new = dict(deepcopy(old), serial=2)
-        new["entries"][0]["sha256"] = "c" * 64
-        publish.compare(old, new)
-        new["entries"][0]["manifest"]["files"]["bin/plugin.exe"] = "d" * 64
-        with self.assertRaisesRegex(ValueError, "bump"):
-            publish.compare(old, new)
-
-    def test_revoke_and_extra_entries(self):
-        with zipfile.ZipFile(self.asset, "a") as z:
-            z.writestr("../escape", b"")
-        with self.assertRaisesRegex(ValueError, "unexpected archive"):
-            self.sign()
-        (self.root / "marketplace/revoked.json").write_bytes(b'[{"id":"demo.cards","version":"1.0.0"}]')
-        with self.assertRaisesRegex(ValueError, "revoked"):
-            store.sources()
-
-    def test_changed_manifest_or_missing_target(self):
-        with zipfile.ZipFile(self.asset) as z:
-            m = store.loads(z.read("manifest.json"))
-        with zipfile.ZipFile(self.asset, "w") as z:
+        def renamed(z, m, data):
             z.writestr("manifest.json", store.encode(dict(m, name="Other")))
-            z.writestr("cards.json", b"{}")
-        with self.assertRaisesRegex(ValueError, "unreviewed manifest"):
-            self.sign()
-        self.asset.rename(self.root / "missing.fdplug")
-        with self.assertRaisesRegex(ValueError, "missing"):
-            self.sign()
+            z.writestr("cards.json", data)
 
-    def legacy_index(self):
-        payload = store.encode({"schema": 1, "serial": 1, "entries": [], "revoked": []})
-        return store.encode({"payload": store.b64(payload), "signature": store.b64(self.key.sign(payload))})
+        def escape(z, m, data):
+            z.writestr("manifest.json", store.encode(m))
+            z.writestr("cards.json", data)
+            z.writestr("../escape", b"")
 
-    def test_publisher_uploads_only_current_snapshot_assets(self):
-        old = self.previous_index()
-        merged = self.root / "merged-published"
-        store.sign(self.inputs, merged, self.key, "plugins-456-1", 9001,
-                   old, self.previous_public)
-        previous = old
-        uploaded = []
-        stable = old
+        for change, message in ((extra, "reviewed source"), (renamed, "unreviewed manifest"),
+                                (escape, "unexpected archive")):
+            with self.assertRaisesRegex(ValueError, message):
+                store.sign(rebuild(change), self.root / f"no{self.runs}", self.key, "plugins-9-1")
+        empty = self.root / "empty"
+        empty.mkdir()
+        with self.assertRaisesRegex(ValueError, "missing or extra"):
+            store.sign(empty, self.root / "none", self.key, "plugins-9-1")
 
-        def mock_gh(*args):
-            nonlocal stable
-            if args[0] == "api":
-                return b"reviewed"
-            if args[:2] == ("release", "download"):
-                if args[2] == publish.STABLE:
-                    return stable
-                asset = args[args.index("--pattern") + 1]
-                return (merged / asset).read_bytes()
-            if args[:2] == ("release", "create"):
-                uploaded.extend(Path(value).name for value in args if value.endswith(".fdplug"))
-                return b""
-            if args[:3] == ("release", "upload", publish.STABLE):
-                self.assertIn("--clobber", args)
-                stable = (merged / "index.json").read_bytes()
-                return b""
-            self.fail("unexpected publication command")
+    def test_publishing_twice_keeps_both_copies_in_step(self):
+        hub = FakeGitHub().patch(self)
+        self.assertIsNone(publish.current(REPO, "official", self.public))
+        outputs, tag, first = self.release()
+        publish.official(REPO, outputs, tag, "a" * 40, self.public)
+        raw = (outputs / "index.json").read_bytes()
+        self.assertEqual(hub.releases["plugin-store-v3"]["index.json"], raw)
+        self.assertEqual(hub.branch["official/index.json"], raw)
+        self.assertEqual(set(hub.releases[tag]), {"demo.cards-1.0.0-universal.fdplug"})
+        self.write(dict(self.template, version="1.1.0"))
+        outputs, tag, _ = self.release(first)
+        publish.official(REPO, outputs, tag, "b" * 40, self.public)
+        self.assertEqual(set(hub.releases[tag]), {"demo.cards-1.1.0-universal.fdplug"})
+        self.assertEqual(publish.current(REPO, "official", self.public), (outputs / "index.json").read_bytes())
+        # Replaying the earlier directory must not work.
+        with self.assertRaisesRegex(ValueError, "rollback"):
+            publish.advance(REPO, "official", self.root / "out1/index.json", self.public, "c" * 40)
 
-        with patch.object(publish, "gh", mock_gh):
-            publish.publish(merged, "reviewed", "plugins-456-1", 9001, False, self.public,
-                            repository=publish.SOURCE_REPOSITORY)
-        self.assertEqual(uploaded, [self.asset.name])
+    def test_an_interrupted_update_recovers_without_starting_over(self):
+        hub = FakeGitHub().patch(self)
+        outputs, tag, first = self.release()
+        publish.official(REPO, outputs, tag, "a" * 40, self.public)
+        self.write(dict(self.template, version="1.1.0"))
+        outputs, tag, _ = self.release(first)
+        hub.break_upload = True
+        with self.assertRaises(github.Unavailable):
+            publish.official(REPO, outputs, tag, "b" * 40, self.public)
+        self.assertNotIn("index.json", hub.releases["plugin-store-v3"])
+        live = store.verify_index(publish.current(REPO, "official", self.public), self.public, "official")
+        self.assertEqual(live, first)
+        hub.break_upload = False
+        outputs, tag, _ = self.release(live)
+        hub.break_branch = True
+        with self.assertRaises(github.Unavailable):
+            publish.official(REPO, outputs, tag, "b" * 40, self.public)
+        self.assertNotEqual(hub.branch["official/index.json"], hub.releases["plugin-store-v3"]["index.json"])
+        # With both copies lost, a person decides; the serial never silently restarts.
+        hub.releases["plugin-store-v3"].clear()
+        hub.branch.clear()
+        with self.assertRaisesRegex(ValueError, "restore one by hand"):
+            publish.current(REPO, "official", self.public)
 
-    def test_corrupt_readback_never_updates_pointer(self):
-        self.sign()
-        previous = self.legacy_index()
-        current = previous
-        calls = 0
+    def test_published_packages_can_not_be_replaced(self):
+        _, _, first = self.release()
+        changed = deepcopy(first)
+        changed["serial"] = 2
+        publish.compare(first, changed)
+        changed["entries"][0]["sha256"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "bump the plugin version"):
+            publish.compare(first, changed)
+        with self.assertRaisesRegex(ValueError, "lost revocation"):
+            publish.compare(dict(first, revoked=[{"id": "demo.foo", "version": "1.0.0"}]), dict(first, serial=2))
 
-        def mock_gh(*args):
-            nonlocal current, calls
-            if args[0] == "api":
-                return b"reviewed"
-            if args[:2] == ("release", "download"):
-                if args[2] == publish.STABLE:
-                    return current
-                return b"corrupt"
-            if args[:2] == ("release", "create"):
-                return b""
-            if args[:3] == ("release", "upload", publish.STABLE):
-                calls += 1
-                current = (self.outputs / "index.json").read_bytes()
-                return b""
-            self.fail("unexpected publication command")
+    def test_unexpected_files_and_names_stop_a_release(self):
+        FakeGitHub().patch(self)
+        outputs, tag, _ = self.release()
+        (outputs / "notes.txt").write_text("x")
+        with self.assertRaisesRegex(ValueError, "unexpected file"):
+            publish.official(REPO, outputs, tag, "a" * 40, self.public)
+        for name in ("", "owner/repo.git", "host/owner/repo", "../repo", "owner/..", "owner/repo?q=1", "-owner/repo"):
+            with self.assertRaisesRegex(ValueError, "owner/name"):
+                github.repository(name)
 
-        with patch.object(publish, "gh", mock_gh):
-            with self.assertRaisesRegex(ValueError, "published bytes differ"):
-                publish.publish(self.outputs, "reviewed", self.tag, 1001, False, self.public,
-                                repository=publish.SOURCE_REPOSITORY)
-        self.assertEqual(calls, 0)
-
-    def test_failed_index_replacement_restores_previous_snapshot_without_clobber(self):
-        self.sign()
-        previous = (self.outputs / "index.json").read_bytes()
-        next_tag = "plugins-456-1"
-        updated = self.root / "next"
-        store.sign(self.inputs, updated, self.key, next_tag, 2001)
-        restored = []
-
-        def mock_gh(*args):
-            if args[0] == "api":
-                return b"reviewed"
-            if args[:2] == ("release", "create"):
-                return b""
-            if args[:2] == ("release", "download"):
-                if args[2] == publish.STABLE:
-                    return previous
-                return (updated / args[args.index("--pattern") + 1]).read_bytes()
-            if args[:3] == ("release", "upload", publish.STABLE):
-                if "--clobber" in args:
-                    raise subprocess.CalledProcessError(1, "gh")
-                restored.append(Path(args[-1]).read_bytes())
-                return b""
-            self.fail("unexpected command")
-
-        with patch.object(publish, "gh", mock_gh), self.assertRaises(subprocess.CalledProcessError):
-            publish.publish(updated, "reviewed", next_tag, 2001, False, self.public,
-                            repository=publish.SOURCE_REPOSITORY)
-        self.assertEqual(restored, [previous])
-
-    def test_existing_store_rejects_bootstrap_mode(self):
-        self.sign()
-        with patch.object(publish, "gh") as gh, self.assertRaisesRegex(ValueError, "bootstrap is disabled"):
-            publish.publish(self.outputs, "reviewed", self.tag, 1001, True, self.public,
-                            repository=publish.SOURCE_REPOSITORY)
-        gh.assert_not_called()
-
-    def test_target_cannot_be_inferred_or_redirected(self):
-        env = {"GITHUB_REPOSITORY": publish.SOURCE_REPOSITORY, "GITHUB_REF": "refs/heads/main",
-               "GITHUB_EVENT_NAME": "workflow_dispatch"}
-        with patch.object(publish, "gh") as gh:
-            for invalid in ("", "owner/repo.git", "host/owner/repo", "https://github.com/org/repo",
-                            "../repo", "owner/..", "owner/repo?query=1", "-owner/repo"):
-                with self.assertRaisesRegex(ValueError, "owner/name"):
-                    publish.publish(self.outputs, "local", self.tag, 1001, False, self.public,
-                                    repository=invalid)
-            with patch.dict("os.environ", dict(env, PLUGIN_STORE_REPOSITORY="org/store",
-                                             CONFIRM_REPOSITORY="org/other"), clear=True), \
-                    self.assertRaisesRegex(ValueError, "not confirmed"):
-                publish.main()
-            with patch.dict("os.environ", dict(env, PLUGIN_STORE_REPOSITORY="org/store",
-                                             CONFIRM_REPOSITORY="org/store"), clear=True), \
-                    self.assertRaisesRegex(ValueError, "authorization"):
-                publish.main()
-            gh.assert_not_called()
-        self.sign()
-        with patch.object(publish, "gh", side_effect=[b"reviewed", b"other/repo"]), \
-                self.assertRaisesRegex(ValueError, "renamed"):
-            publish.publish(self.outputs, "reviewed", self.tag, 1001, False, self.public,
-                            repository="org/store")
-
-    def test_separate_repository_pins_its_own_commit_and_only_moves_its_index(self):
-        self.sign()
-        destination = "new-owner/plugin-market"
-        tip = "a" * 40
-        current = self.legacy_index()
-        writes = []
-
-        def mock_gh(*args):
-            nonlocal current
-            if args[0] == "api":
-                return {f"repos/{publish.SOURCE_REPOSITORY}/git/ref/heads/main": b"reviewed",
-                        f"repos/{destination}": destination.encode(),
-                        f"repos/{destination}/commits/HEAD": tip.encode()}[args[1]]
-            self.assertEqual(args[args.index("--repo") + 1], destination)
-            if args[:2] == ("release", "download"):
-                if args[2] == publish.STABLE:
-                    return current
-                self.assertEqual(args[2], self.tag)
-                return (self.outputs / args[args.index("--pattern") + 1]).read_bytes()
-            writes.append(args[:3])
-            if args[:2] == ("release", "create"):
-                self.assertEqual(args[args.index("--target") + 1], tip)
-                self.assertIn(f"{publish.SOURCE_REPOSITORY}@reviewed", args[args.index("--notes") + 1])
-            else:
-                self.assertIn("--clobber", args)
-                current = Path(args[args.index("--clobber") - 1]).read_bytes()
-            return b""
-
-        with patch.object(publish, "gh", mock_gh):
-            publish.publish(self.outputs, "reviewed", self.tag, 1001, False, self.public,
-                            repository=destination)
-        self.assertEqual(writes, [("release", "create", self.tag), ("release", "upload", publish.STABLE)])
-        self.assertEqual(current, (self.outputs / "index.json").read_bytes())
+    def test_the_page_escapes_what_authors_write(self):
+        _, _, official = self.release()
+        entry = deepcopy(official["entries"][0])
+        entry.update(repository="mallory/x", tag="v1")
+        entry["manifest"].update(id="mallory.x", name="<script>alert(1)</script>", meta={"author": '"><img src=x>'})
+        html = page.page(official, {"entries": [entry], "revoked": []}, REPO)
+        self.assertIn("Cards", html)
+        self.assertIn("&lt;script&gt;alert(1)", html)
+        self.assertNotIn("<img", html)
+        self.assertIn("https://github.com/mallory/x/releases/download/v1/", html)
+        self.assertNotIn("mallory", page.page(official, None, REPO))
 
 
 if __name__ == "__main__":
