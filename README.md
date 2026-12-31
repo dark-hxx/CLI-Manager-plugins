@@ -10,6 +10,7 @@
 
 ```
 plugins/<插件 ID>/   官方插件源码：plugin.json 清单，locales/ 翻译，payload/ 静态数据
+examples/           示例插件，可以复制去改，不会发布到市场
 community/          第三方插件的投稿说明、批准和屏蔽名单
 marketplace/        打包、签名、发布和扫描工具
 ```
@@ -43,7 +44,7 @@ python CLI-Manager/plugin-sdk/plugin.py init nord-theme --kind resource --id ali
 
 `--id` 是插件的唯一标识，全部小写，发布后不要再改。第三方插件必须以自己的 GitHub 用户名开头，例如 `alice.nord-theme`；`cli-manager.` 开头的留给官方。
 
-生成的工程：
+也可以不用 `init`，直接复制一份[示例插件](examples)来改。生成的工程：
 
 ```
 nord-theme/
@@ -87,7 +88,7 @@ nord-theme/
 }
 ```
 
-全部字段见[本地插件说明](https://github.com/dark-hxx/CLI-Manager/blob/clim-gpui/docs/本地插件.md)，原生插件的接口见 [SDK 说明](https://github.com/dark-hxx/CLI-Manager/blob/clim-gpui/plugin-sdk/README.md)。完整例子可以看[内置主题](plugins/cli-manager.themes)。
+全部字段见[本地插件说明](https://github.com/dark-hxx/CLI-Manager/blob/clim-gpui/docs/本地插件.md)，原生插件的接口见 [SDK 说明](https://github.com/dark-hxx/CLI-Manager/blob/clim-gpui/plugin-sdk/README.md)。可以运行的例子见[示例插件](examples)：一个主题，一个带状态栏和菜单的声明式插件。
 
 ### 4. 检查和打包
 

@@ -288,5 +288,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("mallory", page.page(official, None, REPO))
 
 
+class ExampleTests(unittest.TestCase):
+    def test_the_examples_are_valid_and_never_published(self):
+        folders = sorted(p.parent for p in (store.ROOT / "examples").glob("*/plugin.json"))
+        self.assertTrue(folders)
+        for folder in folders:
+            with self.subTest(example=folder.name):
+                manifest = store.loads((folder / "plugin.json").read_bytes())
+                store.merge_locales(folder, manifest)
+                payload = store.source_payload(folder)
+                manifest.update(target="universal", files={k: store.digest(v) for k, v in payload.items()})
+                store.validate_manifest(manifest)
+                self.assertTrue(manifest["id"].startswith("example."))
+                self.assertNotIn(manifest["id"], store.catalog())
+
+
 if __name__ == "__main__":
     unittest.main()

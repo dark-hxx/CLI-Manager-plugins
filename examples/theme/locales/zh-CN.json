@@ -1,0 +1,8 @@
+{
+  "name": "落日",
+  "description": "暖色调的浅色与深色主题，带配套的代码高亮和终端颜色。",
+  "theme.sunset-light": "落日 浅色",
+  "themeDesc.sunset-light": "只写了三种必填颜色，其余由程序推算。",
+  "theme.sunset-dark": "落日 深色",
+  "themeDesc.sunset-dark": "界面、代码和终端颜色都自己指定。"
+}
