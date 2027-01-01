@@ -1,6 +1,7 @@
 """Build, sign and verify the store's packages and its two signed directories.
 
 Building needs no key. In the signing job, read only reviewed sources and ZIP data.
+Native programs are compiled by `build` on a matching system, never while signing.
 """
 import argparse
 import base64
@@ -9,7 +10,9 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import stat
+import subprocess
 import sys
 import zipfile
 
@@ -21,6 +24,11 @@ MIB = 1024 * 1024
 PACKAGE_BOUND = 32 * MIB
 INDEX_BOUND = 4 * MIB
 ENTRY_BOUND = 2048
+# Every native package carries the digest of the source it was built from. Programs are not
+# reproducible across runners, so this is how a source change without a version bump is noticed.
+SOURCE = "source.sha256"
+HOSTS = {("Windows", "amd64"): "windows-x64", ("Darwin", "x86_64"): "darwin-x64",
+         ("Darwin", "arm64"): "darwin-arm64"}
 SCHEMA = 3
 # Each directory has its own key and its own fixed Release. Desktop builds
 # before v3 keep reading plugin-store-v2, which this repository never writes.
@@ -74,7 +82,7 @@ def public_key(channel):
 
 def source_folder(pid, entry):
     validate_id(pid)
-    require(isinstance(entry, dict) and not entry, "plugin catalog entries must be empty objects")
+    require(isinstance(entry, dict) and entry.keys() <= {"targets"}, "unknown plugin catalog option")
     return ROOT / "plugins" / pid
 
 
@@ -94,11 +102,11 @@ def sources():
         require(declared == pid and "+" not in ver, "wrong plugin id or build metadata")
         require((pid, ver) not in banned, "cannot publish revoked version")
         native = template["type"] == "native"
-        require(not native, "this store publishes data-only universal plugins")
+        require(native == ("targets" in entry), "list targets for native plugins, and only for them")
         require(not ({"files", "target"} & template.keys()) and not (native and "entry" in template),
                 "generated fields must not be set in the template")
         allowed = TARGETS if native else ("universal",)
-        targets = entry.get("targets", list(allowed))
+        targets = entry.get("targets", ["universal"])
         require(isinstance(targets, list) and targets and
                 all(isinstance(t, str) and t in allowed for t in targets) and
                 len(set(targets)) == len(targets), "invalid or duplicate targets")
@@ -114,18 +122,19 @@ def sources():
 
 
 def build(target, output):
-    require(target == "universal", "this store contains data-only universal plugins")
     output.mkdir(parents=True, exist_ok=False)
     for name, meta in sources().items():
-        require(meta["target"] == target, "catalog target mismatch")
-        folder = source_folder(meta["id"], catalog()[meta["id"]])
-        payload = source_payload(folder)
+        if meta["target"] != target:
+            continue
+        folder = ROOT / "plugins" / meta["id"]
+        payload = reviewed_files(meta)
+        native = meta["type"] == "native"
+        if native:
+            payload[meta["entry"]] = compile_program(folder, target)
         manifest = dict(meta, files={path: digest(data) for path, data in payload.items()})
         validate_manifest(manifest)
         raw = encode(manifest)
-        require(len(raw) <= 256 * 1024 and len(payload[manifest["entry"]]) <= MIB,
-                "manifest or entry too large")
-        require(isinstance(loads(payload[manifest["entry"]]), dict), "expected JSON object entry")
+        require(len(raw) <= 256 * 1024, "manifest too large")
         with zipfile.ZipFile(output / name, "x", allowZip64=False) as archive:
             for path, data in sorted({"manifest.json": raw, **payload}.items()):
                 info = zipfile.ZipInfo(path)
@@ -133,6 +142,58 @@ def build(target, output):
                 info.external_attr = 0o100644 << 16
                 archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
         inspect(output / name, meta)
+
+
+def compile_program(folder, target):
+    """Compile a native plugin for this system. Cargo's output stays out of the reviewed source."""
+    import notices
+    require(HOSTS.get((platform.system(), platform.machine().lower())) == target,
+            f"build {target} packages on a matching system")
+    # Build paths would otherwise end up in panic messages.
+    home = Path(os.getenv("CARGO_HOME") or Path.home() / ".cargo")
+    private = {str(Path.home()): "/home", str(ROOT): "/store", str(home): "/cargo"}
+    env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target" / "native"))
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        f"--remap-path-prefix={old}={new}" for old, new in private.items())
+    result = subprocess.run(["cargo", "build", "--locked", "--release", "--bins", "--target",
+                             TARGETS[target], "--message-format=json-render-diagnostics"],
+                            cwd=folder, env=env, stdout=subprocess.PIPE, check=True)
+    programs = [item["executable"] for item in map(json.loads, result.stdout.splitlines())
+                if item.get("reason") == "compiler-artifact" and item.get("executable")
+                and "bin" in item["target"]["kind"]]
+    require(len(programs) == 1, "a native plugin must build exactly one program")
+    raw = Path(programs[0]).read_bytes()
+    require(not any(path.encode() in raw for path in private), "the program contains local paths")
+    licenses = folder / "payload" / notices.NAME
+    require(licenses.is_file() and licenses.read_text(encoding="utf8") == notices.render(folder, TARGETS[target]),
+            f"{notices.NAME} is out of date: run marketplace/notices.py")
+    return raw
+
+
+def source_digest(folder):
+    """One digest over every reviewed file of a plugin, by path and content."""
+    hashes = {}
+    for path in folder.rglob("*"):
+        name = path.relative_to(folder).as_posix()
+        if name.split("/")[0] == "target":  # local cargo output, ignored by git
+            continue
+        require(not path.is_symlink(), "linked source")
+        if not path.is_dir():
+            regular(path)
+            hashes[name] = digest(path.read_bytes())
+    return digest(encode(hashes))
+
+
+def reviewed_files(meta):
+    """Everything a package holds that can be checked against the source: all but a native program."""
+    folder = ROOT / "plugins" / meta["id"]
+    if meta["type"] != "native":
+        return source_payload(folder)
+    files = source_payload(folder) if (folder / "payload").exists() else {}
+    require(not {SOURCE, meta["entry"]} & files.keys(), "generated files must not be in payload")
+    files[SOURCE] = (source_digest(folder) + "\n").encode()
+    return files
 
 
 def source_payload(folder):
@@ -149,9 +210,13 @@ def source_payload(folder):
     return files
 
 
-def static_files(pid):
-    return {name: digest(data) for name, data in
-            source_payload(source_folder(pid, catalog()[pid])).items()}
+def expected_files(meta, files):
+    """The hashes a package must list. `files` only supplies the hash of a native program."""
+    expected = {name: digest(data) for name, data in reviewed_files(meta).items()}
+    if meta["type"] == "native":
+        require(meta["entry"] in files, "missing native program")
+        expected[meta["entry"]] = files[meta["entry"]]
+    return expected
 
 
 def check_program(raw, target):
@@ -202,7 +267,7 @@ def inspect(path, template):
     require(regular(path) <= PACKAGE_BOUND, "oversized package")
     m, raw, payload = read_package(path.read_bytes())
     require(encode(m) == encode(dict(template, files=m["files"])), "unreviewed manifest")
-    require(m["files"] == static_files(m["id"]), "payload differs from reviewed source")
+    require(m["files"] == expected_files(template, m["files"]), "payload differs from reviewed source")
     return m, raw, payload
 
 
@@ -249,7 +314,7 @@ def pending(old):
         if name not in published:
             fresh.append(name)
             continue
-        built = dict(template, files=static_files(template["id"]))
+        built = dict(template, files=expected_files(template, published[name]["files"]))
         require(encode(built) == encode(published[name]),
                 f"{name}: published plugin changed without a version bump")
     banned = revocations(loads((ROOT / "marketplace" / "revoked.json").read_bytes()))
@@ -296,7 +361,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="mode", required=True)
     compile_cmd = cmd.add_parser("build")
-    compile_cmd.add_argument("--target", default="universal", choices=["universal"])
+    compile_cmd.add_argument("--target", default="universal", choices=["universal", *TARGETS])
     compile_cmd.add_argument("--output", required=True, type=Path)
     signer = cmd.add_parser("sign")
     signer.add_argument("--input", type=Path, required=True)

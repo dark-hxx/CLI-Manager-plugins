@@ -67,6 +67,14 @@ class FakeGitHub:
         return self
 
 
+def program(tail):
+    """The smallest header that passes for a Windows x64 program."""
+    raw = bytearray(128)
+    raw[:2], raw[60], raw[64:70] = b"MZ", 64, b"PE\0\0\x64\x86"
+    raw[86], raw[88:90] = 2, b"\x0b\x02"
+    return bytes(raw) + tail
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -154,13 +162,90 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be retained"):
             self.release(second)
 
-    def test_store_rejects_native_plugins_and_catalog_options(self):
-        self.write({"id": "demo.native", "version": "1.0.0", "type": "native", "name": "Sample", "apiVersion": 1})
-        (self.root / "marketplace/catalog.json").write_bytes(store.encode({"demo.native": {}}))
-        with self.assertRaisesRegex(ValueError, "data-only"):
-            store.build("universal", self.root / "native-output")
-        with self.assertRaisesRegex(ValueError, "empty objects"):
-            store.source_folder("demo.native", {"targets": ["windows-x64"]})
+    def catalog(self, entries):
+        (self.root / "marketplace/catalog.json").write_bytes(store.encode(entries))
+
+    def native(self, version="1.0.0"):
+        """Add a native plugin next to the data plugin, with a stand-in for the compiler."""
+        folder = self.root / "plugins/demo.native"
+        (folder / "src").mkdir(parents=True, exist_ok=True)
+        (folder / "plugin.json").write_bytes(store.encode(
+            {"id": "demo.native", "version": version, "type": "native", "name": "Sample", "apiVersion": 1}))
+        (folder / "src/main.rs").write_bytes(b"fn main() {}")
+        self.catalog({"demo.cards": {}, "demo.native": {"targets": ["windows-x64"]}})
+        self.compiled = 0
+
+        def compile_program(source, target):
+            # Like a real compiler, never the same bytes twice.
+            self.compiled += 1
+            return program(str(self.compiled).encode())
+        override = patch.object(store, "compile_program", compile_program)
+        override.start()
+        self.addCleanup(override.stop)
+        return folder
+
+    def release_all(self, old=None):
+        self.runs += 1
+        inputs, outputs = self.root / f"in{self.runs}", self.root / f"out{self.runs}"
+        store.build("universal", inputs)
+        store.build("windows-x64", self.root / f"win{self.runs}")
+        for path in (self.root / f"win{self.runs}").iterdir():
+            path.rename(inputs / path.name)
+        store.sign(inputs, outputs, self.key, f"plugins-{self.runs}-1", old)
+        return outputs, store.verify_index((outputs / "index.json").read_bytes(), self.public, "official")
+
+    def test_native_plugins_are_built_apart_and_signed_together(self):
+        folder = self.native()
+        name = "demo.native-1.0.0-windows-x64.fdplug"
+        outputs, first = self.release_all()
+        self.assertEqual({e["asset"] for e in first["entries"]}, {"demo.cards-1.0.0-universal.fdplug", name})
+        with zipfile.ZipFile(outputs / name) as z:
+            self.assertEqual(set(z.namelist()),
+                             {"manifest.json", "signature.json", "bin/plugin.exe", store.SOURCE})
+        # Rebuilding gives another program, which is neither a change nor a new release.
+        self.assertEqual(store.pending(first), ([], False))
+        outputs, same = self.release_all(first)
+        self.assertEqual(same["entries"], first["entries"])
+        # Cargo's local output is not source. A source change needs a new version.
+        (folder / "target").mkdir()
+        (folder / "target/junk").write_bytes(b"x")
+        self.assertEqual(store.pending(first), ([], False))
+        (folder / "src/main.rs").write_bytes(b"fn main() { work() }")
+        with self.assertRaisesRegex(ValueError, "without a version bump"):
+            store.pending(first)
+        self.native("1.1.0")
+        self.assertEqual(store.pending(first), (["demo.native-1.1.0-windows-x64.fdplug"], False))
+
+    def test_native_packages_must_hold_a_program_and_the_reviewed_source(self):
+        self.native()
+        template = store.sources()["demo.native-1.0.0-windows-x64.fdplug"]
+
+        def package(**changes):
+            files = {**store.reviewed_files(template), "bin/plugin.exe": program(b"ok"), **changes}
+            path = self.root / "native.fdplug"
+            with zipfile.ZipFile(path, "w") as z:
+                hashes = {k: store.digest(v) for k, v in files.items()}
+                z.writestr("manifest.json", store.encode(dict(template, files=hashes)))
+                for key, data in files.items():
+                    z.writestr(key, data)
+            return path
+        store.inspect(package(), template)
+        for changes, message in (({"bin/plugin.exe": b"MZ" + bytes(200)}, "invalid x64"),
+                                 ({store.SOURCE: b"other"}, "reviewed source"),
+                                 ({"extra.txt": b"x"}, "reviewed source")):
+            with self.assertRaisesRegex(ValueError, message):
+                store.inspect(package(**changes), template)
+
+    def test_only_native_plugins_list_targets(self):
+        self.native()
+        for entries, message in (({"demo.native": {}}, "only for them"),
+                                 ({"demo.cards": {"targets": ["windows-x64"]}}, "only for them"),
+                                 ({"demo.native": {"targets": ["universal"]}}, "duplicate targets"),
+                                 ({"demo.native": {"targets": []}}, "duplicate targets"),
+                                 ({"demo.native": {"path": ".."}}, "unknown plugin catalog option")):
+            self.catalog(entries)
+            with self.assertRaisesRegex(ValueError, message):
+                store.sources()
 
     def test_locales_are_part_of_the_reviewed_source(self):
         folder = self.root / "plugins/demo.cards/locales"

@@ -1,3 +1,4 @@
 {
-  "cli-manager.themes": {}
+  "cli-manager.themes": {},
+  "fardock.clim-remote": {"targets": ["windows-x64"]}
 }
