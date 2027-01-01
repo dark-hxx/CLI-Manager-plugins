@@ -1,5 +1,7 @@
 CLI-Manager 插件第三方声明
 
+fardock.clim-remote: 依赖许可见 plugins/fardock.clim-remote/payload/THIRD-PARTY.txt。
+
 cli-manager.themes: Claude 浅色与深色的颜色来自 claude-theme，
 Copyright (c) 2025 Mundi Morgado, https://github.com/mundizzle/claude-theme，
 经 Tap-Code 调整，Copyright (c) 2026 Tap-Code。按下列 MIT 许可分发。

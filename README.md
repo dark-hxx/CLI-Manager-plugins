@@ -9,7 +9,7 @@
 ## 目录
 
 ```
-plugins/<插件 ID>/   官方插件源码：plugin.json 清单，locales/ 翻译，payload/ 静态数据
+plugins/<插件 ID>/   官方插件源码：plugin.json 清单，locales/ 翻译，payload/ 静态数据；原生插件另有 Rust 源码
 examples/           示例插件，可以复制去改，不会发布到市场
 community/          第三方插件的投稿说明、批准和屏蔽名单
 marketplace/        打包、签名、发布和扫描工具
@@ -18,8 +18,9 @@ marketplace/        打包、签名、发布和扫描工具
 | 官方插件 | 类型 | 说明 | 主程序要求 |
 | --- | --- | --- | --- |
 | [内置主题](plugins/cli-manager.themes/plugin.json) `cli-manager.themes` | 资源，通用 | Claude 浅色与深色，以及原有 24 套配色，都带有配套终端颜色 | 支持 `ui.themes.v1` |
+| [局域网远程](plugins/fardock.clim-remote/plugin.json) `fardock.clim-remote` | 原生，Windows x64 | 在局域网内连接另一台电脑，使用它的项目、终端和对话 | 支持 `remote.workspace.v1` |
 
-内置主题也随主程序附带。第三方来源与许可见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
+内置主题也随主程序附带。第三方来源与许可见 [THIRD-PARTY.txt](THIRD-PARTY.txt)；原生插件的依赖许可放在各自的 `payload/THIRD-PARTY.txt`，随插件包分发。
 
 ## 插件开发流程
 
@@ -132,4 +133,12 @@ python CLI-Manager/plugin-sdk/plugin.py pack nord-theme --output output
 
 已发布的版本不能改内容，忘记升版本号时发布会停下来。要撤回某个版本，把它加进 `marketplace/revoked.json`。
 
-目前只接受不含可执行程序的官方插件（资源和声明式）。密钥、首次设置和目录格式见[发布工具](marketplace/README.md)。
+原生官方插件还要注意：
+
+- 在 `catalog.json` 里写明平台，例如 `{"targets": ["windows-x64"]}`。目前工作流只构建 `windows-x64`。
+- `Cargo.toml`、`Cargo.lock` 和 `plugin.json` 的版本号一起改。
+- `sdk/` 是主仓库 `plugin-sdk` 的副本，接口变化时同步过来。
+- 依赖有变化时运行 `python marketplace/notices.py plugins/<插件 ID>` 更新许可清单，否则打包会停下来。
+- 插件目录里的任何文件改了都算新内容，必须升版本号。
+
+密钥、首次设置和目录格式见[发布工具](marketplace/README.md)。
